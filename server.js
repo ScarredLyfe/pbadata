@@ -1011,7 +1011,41 @@ function playerHasHistory(pid, B = []) {
   }
   return false;
 }
+// Merge one player record's league history into another (same league base B): every box score line
+// and award saved under `from` moves to `to`. Returns false (and changes nothing) if both records
+// have a line in the same game, since that can't be one person.
+function sharesAGame(from, to, B = []) {
+  const box = getAt(root, [...B, 'boxscores']) || {};
+  for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {})) {
+    const g = box[sid][wk][gid] || {};
+    const has = id => (g.teamA && g.teamA[id]) || (g.teamB && g.teamB[id]);
+    if (has(from) && has(to)) return true;
+  }
+  return false;
+}
+function moveHistory(from, to, B = []) {
+  const box = getAt(root, [...B, 'boxscores']) || {};
+  let lines = 0;
+  for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {}))
+    for (const side of ['teamA', 'teamB']) {
+      const row = box[sid][wk][gid] && box[sid][wk][gid][side] && box[sid][wk][gid][side][from];
+      if (!row) continue;
+      root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, to], row);
+      root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, from], null);
+      lines++;
+    }
+  const aw = getAt(root, [...B, 'awards']) || {};
+  for (const sid of Object.keys(aw)) {
+    const list = aw[sid] && aw[sid].list; if (!list) continue;
+    for (const i of Object.keys(list)) if (list[i] && list[i].playerId === from) root = setAt(root, [...B, 'awards', sid, 'list', i, 'playerId'], to);
+  }
+  return lines;
+}
+
 // Move an unlinked player profile (in every league) onto a newly linked Roblox account.
+// If the new Roblox account already has its own profile, the two are merged: its games and awards
+// move onto the profile being moved, and the other record is removed. Refused only if both
+// profiles played in the same game (they can't be the same person).
 function relinkPlayer(token, rec) {
   const skey = 'relink:' + crypto.createHash('sha256').update(String(token)).digest('hex');
   const rel = sessions[skey];
@@ -1024,8 +1058,8 @@ function relinkPlayer(token, rec) {
     if (!P || !db[P]) continue;
     const Q = Object.keys(db).find(k => k !== P && String((db[k] || {}).robloxId || '') === newId);
     // A profile the new Roblox account already has: fold it in if it's empty, refuse if it has history.
-    if (Q && playerHasHistory(Q, B)) return { error: 'That Roblox account already has its own player profile with stats. Link a different account, or ask an admin to merge them.' };
-    plan.push({ B, P, Q, db });
+    if (Q && playerHasHistory(Q, B) && sharesAGame(Q, P, B)) return { error: 'Both of these player profiles played in the same game, so they can\'t be merged. Link a different account, or ask an admin for help.' };
+    plan.push({ B, P, Q, db, merge: !!(Q && playerHasHistory(Q, B)) });
   }
   if (!plan.length) { delete sessions[skey]; saveSessions(); return { ok: false }; }
   // The Discord link travels with the profile, unless someone else has linked that Discord since.
@@ -1036,7 +1070,8 @@ function relinkPlayer(token, rec) {
     const takenProfile = plan.some(({ db, P }) => Object.keys(db).some(k => k !== P && db[k] && String(db[k].discordId || '') === String(first.discordId)));
     if (!takenAcct && !takenProfile) { rec.discordId = first.discordId; rec.discordUsername = first.discordUsername || ''; rec.discordLinkedAt = Date.now(); }
   }
-  for (const { B, P, Q, db } of plan) {
+  for (const { B, P, Q, db, merge } of plan) {
+    if (Q && merge) console.log(`[relink] merged ${moveHistory(Q, P, B)} box score line(s) from ${Q} into ${P} (${B.join('/') || 'pba'})`);
     if (Q) {
       if (!db[P].code && db[Q].code) root = setAt(root, [...B, 'data', 'playerdb', P, 'code'], db[Q].code);
       root = setAt(root, [...B, 'data', 'playerdb', Q], null);
