@@ -346,6 +346,56 @@ function applyRobloxProfile(rid, prof) {
   scheduleSave();
   return next;
 }
+// Automatic Roblox sync: every 3 hours (and a minute after the server starts), every linked
+// account's username, display name and avatar are checked with Roblox, 100 accounts per request
+// (users.roblox.com/v1/users and the avatar-headshot batch, both public, no key). A changed name
+// updates the account and its player profiles in both leagues, so nobody has to press Sync.
+// This doesn't touch the Sync button's cooldown.
+const AUTO_SYNC_MS = 3 * 60 * 60 * 1000;
+let autoSyncing = false;
+async function autoSyncRoblox() {
+  if (autoSyncing || !root) return;
+  autoSyncing = true;
+  let renamed = 0, avatars = 0;
+  try {
+    const accts = getAt(root, ['accounts']) || {};
+    const ids = Object.keys(accts).filter(k => /^\d+$/.test(k) && accts[k] && accts[k].robloxId);
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      let users = [];
+      try {
+        const r = await fetch('https://users.roblox.com/v1/users', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userIds: batch.map(Number), excludeBannedUsers: false }), signal: AbortSignal.timeout(15000) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        users = ((await r.json()) || {}).data || [];
+      } catch (e) { console.error('[roblox auto-sync] name lookup failed:', e.message); continue; }
+      const thumbs = {};
+      try {
+        const t = await fetch('https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=' + batch.join(',') + '&size=150x150&format=Png&isCircular=false', { signal: AbortSignal.timeout(15000) });
+        const tj = t.ok ? await t.json() : null;
+        for (const d of (tj && tj.data) || []) if (d && d.state === 'Completed' && d.imageUrl) thumbs[String(d.targetId)] = d.imageUrl;
+      } catch {}
+      for (const u of users) {
+        const rid = String(u.id);
+        const acct = getAt(root, ['accounts', rid]);
+        if (!acct) continue;
+        const next = Object.assign({}, acct);
+        let nameChanged = false;
+        if (u.name && u.name !== acct.username) { next.username = u.name; nameChanged = true; }
+        if (u.displayName && u.displayName !== acct.displayName) { next.displayName = u.displayName; nameChanged = true; }
+        const avChanged = !!thumbs[rid] && thumbs[rid] !== acct.avatar;
+        if (avChanged) next.avatar = thumbs[rid];
+        if (!nameChanged && !avChanged) continue;
+        root = setAt(root, ['accounts', rid], next);
+        if (nameChanged) { ensurePlayerRecord(next); renamed++; } else avatars++;
+      }
+      if (i + 100 < ids.length) await new Promise(r => setTimeout(r, 1500));   // be gentle with Roblox
+    }
+    if (renamed || avatars) { scheduleSave(); console.log(`[roblox auto-sync] ${renamed} name change(s), ${avatars} new avatar(s)`); }
+  } catch (e) { console.error('[roblox auto-sync] failed:', e.message); }
+  finally { autoSyncing = false; }
+}
+
 const DISCORD_FIELDS = ['discordId', 'discordUsername', 'discordGlobalName', 'discordAvatar', 'discordLinkedAt'];
 // Copy (or clear, with null) a player's Discord link onto their account and player profile.
 function setDiscord(robloxId, d) {
@@ -380,15 +430,16 @@ async function finishRobloxLogin(req, pending, robloxId, info, opts = {}) {
   const ip = alts.clientIp(req);
   // New accounts only; skipped for people staff let through with /vpn_allow.
   if (!prev.robloxId && !(su && alts.vpnAllowed(su.discord.discordId)) && (await alts.vpnCheck(ip)).vpn) return E(VPN_MSG);
-  // Signing in refreshes the Roblox name/avatar only for new accounts or when a sync is due,
-  // so signing out and back in can't be used to skip the 24-hour sync cooldown.
-  // (opts.fresh: the code-in-About check just read their profile from Roblox, so always use it.)
+  // Signing in always takes the Roblox name/avatar Roblox just sent (it costs nothing extra), so a
+  // name change shows as soon as they sign in. The Sync button's 24-hour cooldown only restarts when
+  // a sync was due anyway, so signing out and back in doesn't reset it.
+  // (opts.fresh: the code-in-About check just read their profile from Roblox.)
   const fresh = opts.fresh || !prev.robloxId || !prev.lastSyncAt || Date.now() - prev.lastSyncAt >= SYNC_COOLDOWN_MS;
   const rec = {
     robloxId,
-    username: (fresh && (info.preferred_username || info.nickname)) || prev.username || '',
-    displayName: (fresh && (info.name || info.nickname)) || prev.displayName || '',
-    avatar: (fresh && info.picture) || prev.avatar || '',
+    username: (info.preferred_username || info.nickname) || prev.username || '',
+    displayName: (info.name || info.nickname) || prev.displayName || '',
+    avatar: info.picture || prev.avatar || '',
     lastSyncAt: fresh ? Date.now() : prev.lastSyncAt,
     createdAt: prev.createdAt || Date.now(),
     lastLogin: Date.now(),
@@ -1151,6 +1202,9 @@ maybeImport().finally(() => {
   } catch (e) { console.error('Profile setup failed:', e.message); }
   server.listen(PORT, () => {
     console.log(`PBA data server on :${PORT}  data=${DB_FILE}  auth=${REQUIRE_AUTH ? 'discord' : 'OFF'}`);
+    // Roblox names and avatars: checked a minute after start, then every 3 hours.
+    setTimeout(autoSyncRoblox, 60 * 1000);
+    setInterval(autoSyncRoblox, AUTO_SYNC_MS);
     if (!process.env.DATA_DIR && !process.env.RAILWAY_VOLUME_MOUNT_PATH && process.env.RAILWAY_ENVIRONMENT) {
       console.warn('WARNING: no Railway Volume attached — data will be lost on every redeploy!');
     }
