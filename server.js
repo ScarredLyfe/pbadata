@@ -462,6 +462,7 @@ async function finishRobloxLogin(req, pending, robloxId, info, opts = {}) {
     setDiscord(robloxId, su.discord);   // also puts it on the player profiles
     signups.delete(crypto.createHash('sha256').update(pending.signup).digest('hex'));
   }
+  try { mergeStaleProfiles(); } catch (e) { console.error('Profile merge failed:', e.message); }
   scheduleSave();
   alts.record(altKey(rec), ip, pending.device || (su && su.device), su && !prev.robloxId ? 'signup' : 'signin');
 
@@ -735,6 +736,12 @@ async function handleAuth(req, res, url) {
     const accts = getAt(root, ['accounts']) || {};
     const taken = Object.keys(accts).find(k => k !== rid && String((accts[k] || {}).discordId || '') === String(d.id));
     if (taken) return send(res, 409, { error: 'That Discord account is already linked to another player. Unlink it there first.' });
+    const avatar = d.avatar
+      ? `https://cdn.discordapp.com/avatars/${d.id}/${d.avatar}.${String(d.avatar).startsWith('a_') ? 'gif' : 'png'}?size=256`
+      : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(d.id) >> 22n) % 6}.png`;
+    setDiscord(rid, { discordId: String(d.id), discordUsername: d.username || '', discordGlobalName: d.global_name || '', discordAvatar: avatar, discordLinkedAt: Date.now() });
+    // An old profile from a previous Roblox account with this Discord gets merged into this one.
+    try { mergeStaleProfiles(); } catch (e) { console.error('Profile merge failed:', e.message); }
     // Clear this Discord from any other profile still holding it (e.g. one set aside by a Roblox unlink),
     // so a Discord is only ever on one profile.
     for (const B of LEAGUE_BASES) {
@@ -747,10 +754,7 @@ async function handleAuth(req, res, url) {
         }
       });
     }
-    const avatar = d.avatar
-      ? `https://cdn.discordapp.com/avatars/${d.id}/${d.avatar}.${String(d.avatar).startsWith('a_') ? 'gif' : 'png'}?size=256`
-      : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(d.id) >> 22n) % 6}.png`;
-    setDiscord(rid, { discordId: String(d.id), discordUsername: d.username || '', discordGlobalName: d.global_name || '', discordAvatar: avatar, discordLinkedAt: Date.now() });
+
     return send(res, 200, publicUser(getAt(root, ['accounts', rid])));
   }
   if (url.pathname === '/auth/discord/unlink' && req.method === 'POST') {
@@ -1084,6 +1088,51 @@ function moveHistory(from, to, B = []) {
   return lines;
 }
 
+// Old player profiles left behind when someone switches Roblox accounts get merged into the profile
+// they use now, so their stats, awards and team stay together and there's no stale duplicate.
+// An old profile = it has a Roblox ID but that account isn't signed up anymore (or it was unlinked).
+// It belongs to a current profile with the same Discord, one whose previous Roblox IDs include it,
+// or (if that's the only match) the one current profile with the same name. Never merged if both
+// profiles played in the same game (they can't be the same person).
+function mergeStaleProfiles() {
+  const accts = getAt(root, ['accounts']) || {};
+  const live = rid => !!(rid && accts[String(rid)]);
+  const low = v => String(v || '').trim().toLowerCase();
+  let merged = 0;
+  for (const B of LEAGUE_BASES) {
+    const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+    const keys = Object.keys(db).filter(k => db[k]);
+    const isLive = k => live(db[k].robloxId) && !db[k].unlinked;
+    const isStale = k => !!db[k].robloxId && !db[k].deleted && !isLive(k);
+    const current = keys.filter(isLive);
+    for (const S of keys.filter(isStale)) {
+      const s = db[S];
+      let to = current.find(k => s.discordId && String(db[k].discordId || '') === String(s.discordId))
+        || current.find(k => (db[k].previousRobloxIds || []).map(String).includes(String(s.robloxId)));
+      if (!to && s.name) {
+        const names = new Set([low(s.name), low(s.username)].filter(Boolean));
+        const same = current.filter(k => {
+          const a = accts[String(db[k].robloxId)] || {};
+          return [db[k].name, db[k].username, a.displayName, a.username].some(n => n && names.has(low(n)));
+        });
+        if (same.length === 1) to = same[0];
+      }
+      if (!to || sharesAGame(S, to, B)) continue;
+      const lines = moveHistory(S, to, B);
+      const A = getAt(root, [...B, 'data', 'playerdb', to]) || {};
+      if (!A.code && s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'code'], s.code);
+      if (!A.staff && s.staff && (A.code || s.code) === s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'staff'], s.staff);
+      const prevIds = [...new Set([...(A.previousRobloxIds || []), String(s.robloxId), ...(s.previousRobloxIds || [])])].filter(x => x !== String(A.robloxId));
+      root = setAt(root, [...B, 'data', 'playerdb', to, 'previousRobloxIds'], prevIds);
+      root = setAt(root, [...B, 'data', 'playerdb', S], null);
+      console.log(`[profiles] merged old profile ${S} (${s.name}) into ${to}: ${lines} box score line(s) (${B.join('/') || 'pba'})`);
+      merged++;
+    }
+  }
+  if (merged) scheduleSave();
+  return merged;
+}
+
 // Move an unlinked player profile (in every league) onto a newly linked Roblox account.
 // If the new Roblox account already has its own profile, the two are merged: its games and awards
 // move onto the profile being moved, and the other record is removed. Refused only if both
@@ -1189,6 +1238,7 @@ maybeImport().finally(() => {
   try {
     const accts = Object.values(getAt(root, ['accounts']) || {}).filter(a => a && a.robloxId);
     accts.forEach(a => ensurePlayerRecord(a));
+    mergeStaleProfiles();   // old profiles left behind by Roblox account switches
     if (accts.length) saveNow();
   } catch (e) { console.error('Profile setup failed:', e.message); }
   server.listen(PORT, () => {
