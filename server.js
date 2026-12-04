@@ -498,7 +498,7 @@ const signupOf = t => { const s = t && signups.get(crypto.createHash('sha256').u
 const VPN_MSG = 'It looks like you\'re using a VPN or proxy. Turn it off, then try again.';
 
 async function handleAuth(req, res, url) {
-  // Team card on the website: promote / demote (Owner), release (Owner or coach), lineup (Owner).
+  // Team card on the website: promote / demote (Owner), release (Owner or coach).
   // Saved for that league's Discord bot at <league>/bot/teamreq/<id>; the bot checks in Discord
   // that they really own the team, does it, and writes the result back on the request.
   if (url.pathname === '/auth/team/request' && req.method === 'POST') {
@@ -510,21 +510,12 @@ async function handleAuth(req, res, url) {
     const lg = body.league === 'pbca' ? 'pbca' : 'pba';
     const B = lg === 'pbca' ? ['leagues', 'pbca'] : [];
     const type = String(body.type || '');
-    if (!['promote', 'demote', 'release', 'lineup'].includes(type)) return send(res, 400, { error: 'Unknown request' });
+    if (!['promote', 'demote', 'release'].includes(type)) return send(res, 400, { error: 'Unknown request' });
     const id_ = v => (typeof v === 'string' || typeof v === 'number') && /^[\w-]{1,64}$/.test(String(v)) ? String(v) : null;
     const reqRec = { status: 'pending', at: Date.now(), type, by: String(acct.discordId), byRoblox: String(sess.robloxId), teamCode: id_(body.teamCode) };
-    if (type === 'promote' || type === 'demote' || type === 'release') {
-      reqRec.target = id_(body.target);
-      if (!reqRec.target) return send(res, 400, { error: 'Pick a player.' });
-      if (type === 'promote') reqRec.position = ['coach_1', 'coach_2'].includes(body.position) ? body.position : 'coach_1';
-    } else {
-      const spots = ['PG', 'SG', 'SF', 'PF', 'C'];
-      const part = o => { const out = {}; for (const k of spots) { const v = id_(o && o[k]); if (v) out[k] = v; } return out; };
-      // Bench: a list of { player, pos } (as many spots as the roster has players beyond the 5 starters).
-      const benchIn = Array.isArray(body.lineup && body.lineup.bench) ? body.lineup.bench.slice(0, 20) : [];
-      const bench = benchIn.map(b => ({ player: id_(b && b.player), pos: spots.includes(b && b.pos) ? b.pos : null })).filter(b => b.player);
-      reqRec.lineup = { starters: part(body.lineup && body.lineup.starters), bench };
-    }
+    reqRec.target = id_(body.target);
+    if (!reqRec.target) return send(res, 400, { error: 'Pick a player.' });
+    if (type === 'promote') reqRec.position = ['coach_1', 'coach_2'].includes(body.position) ? body.position : 'coach_1';
     // At most 5 waiting requests per person (stops spam).
     const waiting = Object.values(getAt(root, [...B, 'bot', 'teamreq']) || {}).filter(x => x && x.by === reqRec.by && x.status === 'pending').length;
     if (waiting >= 5) return send(res, 429, { error: 'Slow down: wait for your last changes to finish.' });
