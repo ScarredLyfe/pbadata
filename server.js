@@ -234,6 +234,8 @@ function gameLockError(before, after, base) {
     const ow = (oS[sid] || {})[wk] || {}, nw = (nS[sid] || {})[wk] || {};
     for (const gid of keys(ow, nw)) {
       const o = ow[gid], n = nw[gid];
+      // Ties (Stats & Scores → Mark as Tie) are super admin only, both marking one and undoing it.
+      if (!!(o && o.tie) !== !!(n && n.tie)) return 'Only the super admin can mark a game as a tie or undo one.';
       if (!(o && o.locked) && !(n && n.locked)) continue;
       const box = r => getAt(r, [...base, 'boxscores', sid, wk, gid]);
       if (!sameJSON(o, n) || !sameJSON(box(before), box(after))) return 'That game is locked. Only the super admin can change it.';
