@@ -180,6 +180,7 @@ function sectionsForPath(segs) {
   if (a === 'bracket') return ['bracket'];
   if (a === 'accolades' || a === 'awards') return ['accolades'];   // Awards + Player of the Series
   if (a === 'boxscores') return ['stats'];                           // player box scores (Stats & Score)
+  if (a === 'statLogQueue') return ['stats'];                        // Import Stats logs for the bot's Game Logs channel
   if (a === 'applications') return ['applications'];                // staff application forms (the Discord bot's panel)
   return null; // data/adminAccess, data/playerdb, accounts, the root, anything else
 }
