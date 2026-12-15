@@ -613,7 +613,31 @@ async function handleAuth(req, res, url) {
       about = String((await r.json()).description || '');
     } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
     const norm = t => t.toLowerCase().replace(/\s+/g, ' ').trim();
-    if (!norm(about).includes(norm(pend.code))) return send(res, 409, { error: 'The code isn\'t in your Roblox About yet. Paste it in, press Save on Roblox, wait a few seconds, then press Verify again. (Roblox sometimes hides text with #####: if that happens, get a new code.)' });
+    // Roblox's chat filter can hide words from everyone but the owner (they see their own About as
+    // typed, others get ####). So the code also counts when at least 3 of its 5 words show, in order,
+    // with each hidden word replaced by #s.
+    const codeOk = () => {
+      if (norm(about).includes(norm(pend.code))) return true;
+      const want = norm(pend.code).split(' '), got = norm(about).split(' ');
+      for (let i = 0; i + want.length <= got.length; i++) {
+        let shown = 0, ok = true;
+        for (let k = 0; k < want.length && ok; k++) {
+          if (got[i + k] === want[k]) shown++;
+          else if (!/^#+$/.test(got[i + k])) ok = false;
+        }
+        if (ok && shown >= 3) return true;
+      }
+      return false;
+    };
+    if (!codeOk()) {
+      const why = !about.trim() ? 'empty' : /#{3,}/.test(about) ? 'hidden' : 'missing';
+      console.log(`[code-check] ${pend.robloxId}: About ${why} (${about.length} chars) on try ${pend.tries}`);
+      return send(res, 409, { error: why === 'empty'
+        ? 'Roblox shows your About as empty to everyone else. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again. If it still says this, Roblox is hiding your About from other people (this happens on some younger accounts), so use the normal Roblox sign-in instead.'
+        : why === 'hidden'
+        ? 'Roblox is hiding the code with ##### for everyone but you. Press Back, get a new code, and paste that one instead.'
+        : 'The code isn\'t showing in your Roblox About yet. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again.' });
+    }
     let prof;
     try { prof = await fetchRobloxProfile(pend.robloxId); } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
     const r = await finishRobloxLogin(req, pend, pend.robloxId, { preferred_username: prof.username, name: prof.displayName, picture: prof.avatar }, { fresh: true });
