@@ -530,6 +530,36 @@ async function handleAuth(req, res, url) {
     scheduleSave();
     return send(res, 200, { id });
   }
+  // Bracket Challenge: a signed-in player saves their playoff picks for the active playoffs.
+  // Open only while the season's playoffs are on and before any playoff game is final.
+  // Saved at <league>/picks/<season>/<robloxId> = { robloxId, discordId, name, avatar, picks: { "round-match": team }, at }.
+  if (url.pathname === '/auth/picks' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Sign in first.' });
+    const acct = getAt(root, ['accounts', String(sess.robloxId)]);
+    if (!acct) return send(res, 401, { error: 'Sign in first.' });
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    const B = body.league === 'pbca' ? ['leagues', 'pbca'] : [];
+    const sid = String(body.sid || '');
+    if (!/^[\w-]{1,64}$/.test(sid)) return send(res, 400, { error: 'Bad season' });
+    const season = getAt(root, [...B, 'seasons', sid]);
+    if (!season || !season.playoffs) return send(res, 403, { error: 'Brackets open when the playoffs start.' });
+    const cfgWeeks = (Array.isArray(season.seriesConfig) ? season.seriesConfig : Object.values(season.seriesConfig || {}))
+      .flatMap(x => (Array.isArray(x && x.weeks) ? x.weeks : Object.values((x && x.weeks) || {})).map(Number));
+    const regWeeks = +season.regWeeks || (cfgWeeks.length ? Math.max(...cfgWeeks) : Infinity);
+    const sched = getAt(root, [...B, 'schedule', sid]) || {};
+    const started = season.picksLocked || Object.keys(sched).some(w => +w > regWeeks && Object.values(sched[w] || {}).some(g => g && g.status === 'final'));
+    if (started) return send(res, 403, { error: 'Picks are locked. The playoffs already started.' });
+    const picks = {};
+    for (const [k, v] of Object.entries(body.picks || {}).slice(0, 128)) {
+      if (/^\d{1,2}-\d{1,3}$/.test(k) && typeof v === 'string' && /^[\w-]{1,32}$/.test(v)) picks[k] = v;
+    }
+    const rec = { robloxId: String(sess.robloxId), discordId: acct.discordId ? String(acct.discordId) : null,
+      name: acct.displayName || acct.username || 'Player', username: acct.username || null, avatar: acct.avatar || '', picks, at: Date.now() };
+    root = setAt(root, [...B, 'picks', sid, String(sess.robloxId)], Object.keys(picks).length ? rec : null);
+    scheduleSave();
+    return send(res, 200, { ok: true });
+  }
   // Sign-up step 3: Discord. Existing account → signed in. New → a sign-up token for steps 4 and 5.
   if (url.pathname === '/auth/signup/discord' && req.method === 'POST') {
     let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
