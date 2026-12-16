@@ -530,9 +530,9 @@ async function handleAuth(req, res, url) {
     scheduleSave();
     return send(res, 200, { id });
   }
-  // Bracket Challenge: a signed-in player saves their playoff picks for the active playoffs.
-  // Open only while the season's playoffs are on and before any playoff game is final.
-  // Saved at <league>/picks/<season>/<robloxId> = { robloxId, discordId, name, avatar, picks: { "round-match": team }, at }.
+  // Bracket Challenge: a signed-in player submits a playoff bracket. Up to 3 per player, and a
+  // submitted bracket can't be changed. Open only while the season's playoffs are on and before any playoff game is final.
+  // Saved at <league>/picks/<season>/<robloxId> = { robloxId, discordId, name, avatar, brackets: [{ picks: { "round-match": team }, at }] }.
   if (url.pathname === '/auth/picks' && req.method === 'POST') {
     const sess = sessionOf(req);
     if (!sess) return send(res, 401, { error: 'Sign in first.' });
@@ -554,11 +554,21 @@ async function handleAuth(req, res, url) {
     for (const [k, v] of Object.entries(body.picks || {}).slice(0, 128)) {
       if (/^\d{1,2}-\d{1,3}$/.test(k) && typeof v === 'string' && /^[\w-]{1,32}$/.test(v)) picks[k] = v;
     }
+    if (!Object.keys(picks).length) return send(res, 400, { error: 'Make your picks first.' });
+    const path = [...B, 'picks', sid, String(sess.robloxId)];
+    const old = getAt(root, path) || {};
+    // Older saves kept one bracket in "picks"; that counts as bracket 1.
+    const brackets = (Array.isArray(old.brackets) ? old.brackets : Object.values(old.brackets || {})).filter(b => b && b.picks);
+    if (!brackets.length && old.picks && Object.keys(old.picks).length) brackets.push({ picks: old.picks, at: old.at || Date.now() });
+    if (brackets.length >= 3) return send(res, 403, { error: 'You already made 3 brackets, that\'s the max.' });
+    const same = b => { const a = b.picks || {}, ka = Object.keys(a); return ka.length === Object.keys(picks).length && ka.every(k => a[k] === picks[k]); };
+    if (brackets.some(same)) return send(res, 400, { error: 'You already submitted this exact bracket.' });
+    brackets.push({ picks, at: Date.now() });
     const rec = { robloxId: String(sess.robloxId), discordId: acct.discordId ? String(acct.discordId) : null,
-      name: acct.displayName || acct.username || 'Player', username: acct.username || null, avatar: acct.avatar || '', picks, at: Date.now() };
-    root = setAt(root, [...B, 'picks', sid, String(sess.robloxId)], Object.keys(picks).length ? rec : null);
+      name: acct.displayName || acct.username || 'Player', username: acct.username || null, avatar: acct.avatar || '', brackets };
+    root = setAt(root, path, rec);
     scheduleSave();
-    return send(res, 200, { ok: true });
+    return send(res, 200, { ok: true, count: brackets.length });
   }
   // Sign-up step 3: Discord. Existing account → signed in. New → a sign-up token for steps 4 and 5.
   if (url.pathname === '/auth/signup/discord' && req.method === 'POST') {
