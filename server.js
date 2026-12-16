@@ -888,6 +888,19 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/' || url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('PBA data server OK');
   }
+  // Full backup for moving hosts (admin key only): every saved file in the data folder (db.json,
+  // sessions.json, the alt-check files), base64 in one JSON. migrate/restore.js writes them back.
+  if (url.pathname === '/admin/backup' && req.method === 'GET') {
+    if (!ADMIN_KEY || req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 403, { error: 'Admin key required' });
+    try { saveNow && saveNow(); } catch {}
+    const files = {};
+    for (const name of fs.readdirSync(DATA_DIR)) {
+      const full = path.join(DATA_DIR, name);
+      if (/\.(tmp|bak)$/.test(name) || !fs.statSync(full).isFile()) continue;
+      files[name] = fs.readFileSync(full).toString('base64');
+    }
+    return send(res, 200, { at: Date.now(), files });
+  }
   // Alt alerts for the Discord bots (admin key only): queue, ack (posted), decide (Confirm Alt / Not an Alt).
   if (url.pathname.startsWith('/alts/')) {
     if (!ADMIN_KEY || req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 403, { error: 'Admin key required' });
