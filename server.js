@@ -12,6 +12,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 // ─────────────────────────── config ───────────────────────────
 const PORT = process.env.PORT || 8080;
@@ -853,9 +854,18 @@ function cors(req, res) {
   res.setHeader('Access-Control-Expose-Headers', 'ETag');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
+// Responses over 1 KB are gzipped when the caller accepts it (browsers and the bots do). JSON shrinks
+// to about a tenth, which is most of Railway's egress (outgoing data) bill.
 function send(res, status, body, extra = {}) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...extra });
-  res.end(body === undefined ? '' : JSON.stringify(body));
+  const text = body === undefined ? '' : JSON.stringify(body);
+  const accepts = String((res.req && res.req.headers['accept-encoding']) || '');
+  if (text.length > 1024 && /\bgzip\b/.test(accepts)) {
+    const gz = zlib.gzipSync(text, { level: 6 });
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', ...extra });
+    return res.end(gz);
+  }
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...extra });
+  res.end(text);
 }
 function readBody(req) {
   return new Promise((resolve, reject) => {
