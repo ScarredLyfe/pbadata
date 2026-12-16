@@ -854,6 +854,9 @@ function cors(req, res) {
   res.setHeader('Access-Control-Expose-Headers', 'ETag');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
+// A list saved as an array, or as an object ({0: .., 1: ..}) after a Firebase-style save.
+const idList = v => Array.isArray(v) ? v : v && typeof v === 'object' ? Object.values(v) : v ? [v] : [];
+
 // Responses over 1 KB are gzipped when the caller accepts it (browsers and the bots do). JSON shrinks
 // to about a tenth, which is most of Railway's egress (outgoing data) bill.
 function send(res, status, body, extra = {}) {
@@ -1158,7 +1161,7 @@ function mergeStaleProfiles() {
     for (const S of keys.filter(isStale)) {
       const s = db[S];
       let to = current.find(k => s.discordId && String(db[k].discordId || '') === String(s.discordId))
-        || current.find(k => (db[k].previousRobloxIds || []).map(String).includes(String(s.robloxId)));
+        || current.find(k => idList(db[k].previousRobloxIds).map(String).includes(String(s.robloxId)));
       if (!to && s.name) {
         const names = new Set([low(s.name), low(s.username)].filter(Boolean));
         const same = current.filter(k => {
@@ -1172,7 +1175,7 @@ function mergeStaleProfiles() {
       const A = getAt(root, [...B, 'data', 'playerdb', to]) || {};
       if (!A.code && s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'code'], s.code);
       if (!A.staff && s.staff && (A.code || s.code) === s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'staff'], s.staff);
-      const prevIds = [...new Set([...(A.previousRobloxIds || []), String(s.robloxId), ...(s.previousRobloxIds || [])])].filter(x => x !== String(A.robloxId));
+      const prevIds = [...new Set([...idList(A.previousRobloxIds), String(s.robloxId), ...idList(s.previousRobloxIds)])].filter(x => x !== String(A.robloxId));
       root = setAt(root, [...B, 'data', 'playerdb', to, 'previousRobloxIds'], prevIds);
       root = setAt(root, [...B, 'data', 'playerdb', S], null);
       console.log(`[profiles] merged old profile ${S} (${s.name}) into ${to}: ${lines} box score line(s) (${B.join('/') || 'pba'})`);
@@ -1219,7 +1222,7 @@ function relinkPlayer(token, rec) {
     }
     const cur = getAt(root, [...B, 'data', 'playerdb', P]) || {};
     const next = Object.assign({}, cur, { robloxId: newId, username: rec.username, relinkedAt: Date.now(),
-      previousRobloxIds: [...new Set([...(cur.previousRobloxIds || []), String(rel.oldRobloxId)])].filter(x => x !== newId) });
+      previousRobloxIds: [...new Set([...idList(cur.previousRobloxIds), String(rel.oldRobloxId)])].filter(x => x !== newId) });
     if (cur.fromAccount !== false) next.name = rec.displayName || rec.username || cur.name;
     delete next.unlinked; delete next.unlinkedAt;
     // The profile's Discord always matches the account it now belongs to.
