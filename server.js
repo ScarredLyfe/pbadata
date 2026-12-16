@@ -324,6 +324,39 @@ function sessionOf(req) {
 // Roblox profile sync (username / display name / avatar): once per 24 hours per account.
 // The cooldown is stored on the account on the server, so another browser or tab can't skip it.
 const SYNC_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+// A Roblox user's profile bio, for the About/Bio code check. Roblox stopped sending "description" from
+// users.roblox.com/v1/users/<id> (late 2026), so every source is tried and their text is joined:
+//   1. that old endpoint (in case it comes back),
+//   2. Open Cloud users/<id> "about" (needs ROBLOX_API_KEY in the server .env, any Open Cloud key works),
+//   3. the profile service the roblox.com profile page itself uses.
+// Throws only when none of them could be reached.
+async function robloxBio(robloxId) {
+  const id = encodeURIComponent(String(robloxId));
+  const texts = [];
+  let reached = 0;
+  const grab = (v, depth = 0) => {   // every "description" / "about" / "bio" string anywhere in a reply
+    if (!v || typeof v !== 'object' || depth > 8) return;
+    for (const [k, x] of Object.entries(v)) {
+      if (typeof x === 'string' && /^(description|about|bio)$/i.test(k) && x.trim()) texts.push(x);
+      else if (x && typeof x === 'object') grab(x, depth + 1);
+    }
+  };
+  const tries = [
+    () => fetch('https://users.roblox.com/v1/users/' + id, { signal: AbortSignal.timeout(8000) }),
+    process.env.ROBLOX_API_KEY ? () => fetch('https://apis.roblox.com/cloud/v2/users/' + id, { headers: { 'x-api-key': process.env.ROBLOX_API_KEY }, signal: AbortSignal.timeout(8000) }) : null,
+    () => fetch('https://apis.roblox.com/profile-platform-api/v1/profiles/get', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: String(robloxId), profileType: 'User', components: [{ component: 'About' }] }), signal: AbortSignal.timeout(8000) }),
+  ].filter(Boolean);
+  const results = await Promise.allSettled(tries.map(async (t, i) => {
+    const r = await t();
+    if (!r.ok) { console.log(`[code-check] bio source ${i + 1} answered ${r.status}`); return; }
+    reached++;
+    grab(await r.json().catch(() => null));
+  }));
+  if (!reached && results.length) throw new Error('Roblox unreachable');
+  return [...new Set(texts)].join('\n');
+}
+
 async function fetchRobloxProfile(robloxId) {
   const id = encodeURIComponent(robloxId);
   const u = await fetch('https://users.roblox.com/v1/users/' + id, { signal: AbortSignal.timeout(8000) });
@@ -648,11 +681,8 @@ async function handleAuth(req, res, url) {
     if (!pend || pend.exp < Date.now()) { codeLogins.delete(key); return send(res, 410, { error: 'This code expired. Get a new one.', expired: true }); }
     if (++pend.tries > 30) { codeLogins.delete(key); return send(res, 429, { error: 'Too many tries. Get a new code.', expired: true }); }
     let about = '';
-    try {
-      const r = await fetch('https://users.roblox.com/v1/users/' + encodeURIComponent(pend.robloxId), { signal: AbortSignal.timeout(8000) });
-      if (!r.ok) throw new Error(String(r.status));
-      about = String((await r.json()).description || '');
-    } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
+    try { about = await robloxBio(pend.robloxId); }
+    catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
     const norm = t => t.toLowerCase().replace(/\s+/g, ' ').trim();
     // Roblox's chat filter can hide words from everyone but the owner (they see their own About as
     // typed, others get ####). So the code also counts when at least 3 of its 5 words show, in order,
