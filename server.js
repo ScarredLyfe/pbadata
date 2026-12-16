@@ -674,10 +674,10 @@ async function handleAuth(req, res, url) {
       const why = !about.trim() ? 'empty' : /#{3,}/.test(about) ? 'hidden' : 'missing';
       console.log(`[code-check] ${pend.robloxId}: About ${why} (${about.length} chars) on try ${pend.tries}`);
       return send(res, 409, { error: why === 'empty'
-        ? 'Roblox shows your About as empty to everyone else. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again. If it still says this, Roblox is hiding your About from other people (this happens on some younger accounts), so use the normal Roblox sign-in instead.'
+        ? 'Roblox shows your Bio as empty to everyone else. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again. If it still says this, Roblox is hiding your Bio from other people (this happens on some younger accounts), so use the normal Roblox sign-in instead.'
         : why === 'hidden'
         ? 'Roblox is hiding the code with ##### for everyone but you. Press Back, get a new code, and paste that one instead.'
-        : 'The code isn\'t showing in your Roblox About yet. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again.' });
+        : 'The code isn\'t showing in your Roblox Bio yet. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again.' });
     }
     let prof;
     try { prof = await fetchRobloxProfile(pend.robloxId); } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
