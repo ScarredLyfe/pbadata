@@ -308,7 +308,8 @@ function callbackUrl(req) {
 function publicUser(rec) {
   return { robloxId: rec.robloxId, username: rec.username, displayName: rec.displayName, avatar: rec.avatar || '', createdAt: rec.createdAt || null,
     lastSyncAt: rec.lastSyncAt || null, nextSyncAt: rec.lastSyncAt ? rec.lastSyncAt + SYNC_COOLDOWN_MS : null,
-    discordId: rec.discordId || null, discordUsername: rec.discordUsername || '', discordGlobalName: rec.discordGlobalName || '', discordAvatar: rec.discordAvatar || '' };
+    discordId: rec.discordId || null, discordUsername: rec.discordUsername || '', discordGlobalName: rec.discordGlobalName || '', discordAvatar: rec.discordAvatar || '',
+    position: rec.position || null };
 }
 // The signed-in player's session from "Authorization: Bearer <session token>".
 function fmtWait(ms) {
@@ -484,6 +485,7 @@ async function finishRobloxLogin(req, pending, robloxId, info, opts = {}) {
     acceptedTermsAt: Date.now(),
   };
   DISCORD_FIELDS.forEach(f => { if (prev[f] != null) rec[f] = prev[f]; });
+  if (prev.position) rec.position = prev.position;   // the position they picked on their profile
   if (su && !prev.discordId) Object.assign(rec, su.discord);   // the Discord from step 3
   // Linking a new Roblox account after unlinking: move the existing player profile over
   // instead of creating a second one (avoids a stale duplicate under the old name).
@@ -566,6 +568,22 @@ async function handleAuth(req, res, url) {
   // Bracket Challenge: a signed-in player submits a playoff bracket. Up to 3 per player, and a
   // submitted bracket can't be changed. Open only while the season's playoffs are on and before any playoff game is final.
   // Saved at <league>/picks/<season>/<robloxId> = { robloxId, discordId, name, avatar, brackets: [{ picks: { "round-match": team }, at }] }.
+  // A player picks their position on their profile (Customize tab): G, F or C (null clears it).
+  // Saved on their account (accounts/<robloxId>/position), so it's the same in PBA and PBCA.
+  if (url.pathname === '/auth/position' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Sign in first.' });
+    const rid = String(sess.robloxId);
+    const acct = getAt(root, ['accounts', rid]);
+    if (!acct) return send(res, 401, { error: 'Sign in first.' });
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    const pos = body.position == null || body.position === '' ? null : String(body.position).toUpperCase();
+    if (pos !== null && !['G', 'F', 'C'].includes(pos)) return send(res, 400, { error: 'Pick G, F or C.' });
+    root = setAt(root, ['accounts', rid, 'position'], pos);
+    scheduleSave();
+    return send(res, 200, publicUser(getAt(root, ['accounts', rid])));
+  }
+
   if (url.pathname === '/auth/picks' && req.method === 'POST') {
     const sess = sessionOf(req);
     if (!sess) return send(res, 401, { error: 'Sign in first.' });
