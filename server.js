@@ -174,7 +174,7 @@ function sectionsForPath(segs) {
   if (a === 'schedule') return ['schedule', 'stats'];   // matchups (Schedule) and scores (Stats & Score)
   // Which season is active (the one the Discord bots update) is the super admin's call only.
   if (a === 'seasons' && segs.length >= 3 && segs[2] === 'active') return null;
-  if (a === 'seasons' && segs.length >= 3 && segs[2] === 'playoffs') return ['seasons', 'schedule', 'stats', 'bracket'];
+  if (a === 'seasons' && segs.length >= 3 && ['playoffs', 'poPosted'].includes(segs[2])) return ['seasons', 'schedule', 'stats', 'bracket'];
   // A season's week count and series layout can be edited from Schedule / Series too.
   if (a === 'seasons' && segs.length >= 3 && ['regWeeks', 'seriesConfig'].includes(segs[2])) return ['seasons', 'schedule'];
   if (a === 'seasons') return ['seasons'];
