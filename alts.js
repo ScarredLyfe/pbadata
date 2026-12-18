@@ -239,7 +239,11 @@ module.exports = function makeAlts(DATA_DIR) {
     const list = Object.values(db.alerts).filter(a => (all || a.status !== 'not') &&
       (ks.has(a.flagged) || Object.keys(a.matches || {}).some(k => ks.has(k))));
     list.sort((x, y) => (y.status === 'alt') - (x.status === 'alt') || y.lastAt - x.lastAt);
+    // flagged + matches (account keys and yes/no device/network only, never IPs): the bots need them to know
+    // which account in the alert is the flagged one.
+    const matches = a => Object.fromEntries(Object.entries(a.matches || {}).map(([k, m]) => [k, { ip: !!(m && m.ip), dev: !!(m && m.dev) }]));
     return list.map(a => ({ id: a.id, status: a.status, ip: !!a.ip, dev: !!a.dev, lastAt: a.lastAt, posted: a.posted || {},
+      flagged: a.flagged, matches: matches(a), event: a.event || null,
       others: [a.flagged, ...Object.keys(a.matches || {})].filter(k => !ks.has(k)) }));
   }
 
