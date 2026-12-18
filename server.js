@@ -971,6 +971,12 @@ function readBody(req) {
   });
 }
 
+// Sportsbook: reads and writes the same data tree as everything else.
+const sportsbook = require('./bet')({
+  get: segs => getAt(root, segs),
+  set: (segs, v) => { root = setAt(root, segs, v); scheduleSave(); },
+  sessionOf, send, readBody,
+});
 const server = http.createServer(async (req, res) => {
   cors(req, res);
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
@@ -978,6 +984,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/' || url.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('PBA data server OK');
+  }
+  // PBA Sportsbook (bet.js): the board, placing slips, the leaderboard.
+  if (url.pathname.startsWith('/bet/')) {
+    try { if (await sportsbook.handle(req, res, url)) return; } catch (e) { console.error('[sportsbook]', e); return send(res, 500, { error: 'Something went wrong. Try again.' }); }
+    return send(res, 404, { error: 'Not found' });
   }
   // Full backup for moving hosts (admin key only): every saved file in the data folder (db.json,
   // sessions.json, the alt-check files), base64 in one JSON. migrate/restore.js writes them back.
@@ -1387,6 +1398,7 @@ maybeImport().finally(() => {
     // Roblox names and avatars: checked a minute after start, then every 3 hours.
     setTimeout(autoSyncRoblox, 60 * 1000);
     setInterval(autoSyncRoblox, AUTO_SYNC_MS);
+    sportsbook.start();   // pays out slips every minute
     if (!process.env.DATA_DIR && !process.env.RAILWAY_VOLUME_MOUNT_PATH && process.env.RAILWAY_ENVIRONMENT) {
       console.warn('WARNING: no Railway Volume attached — data will be lost on every redeploy!');
     }
