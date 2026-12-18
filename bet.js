@@ -67,13 +67,16 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
   }
 
   // What bets are open for.
-  //  • Playoffs (the season's Playoffs switch is on and playoff games are on the schedule): every playoff
-  //    game that isn't final, whatever round it's in. Slip limits and the +100 go by the earliest round
+  //  • Playoffs (the season's Playoffs switch is on and a round was posted with Post Round): every posted
+  //    playoff game that isn't final, whatever round it's in. Slip limits and the +100 go by the earliest round
   //    that still has a game to play.
   //  • Regular season: the first series with a game that isn't final.
   function currentRound(S) {
     const pending = S.flat.filter(g => !S.isDone(g));
-    const poLeft = [...new Set(pending.filter(g => g.week > S.reg).map(g => g.week))].sort((a, b) => a - b);
+    // Only playoff weeks that were posted with Post Round (the bot saves bot/postedWeeks/<season>/<week>).
+    // Old games left in later weeks (like after the season was shortened) aren't playoff games.
+    const posted = get([...S.B, 'bot', 'postedWeeks', S.sid]) || {};
+    const poLeft = [...new Set(pending.filter(g => g.week > S.reg && posted[g.week]).map(g => g.week))].sort((a, b) => a - b);
     if (S.season.playoffs && poLeft.length) {
       const names = {};
       poLeft.forEach(w => { names[w] = roundName(S, w - S.reg - 1); });
