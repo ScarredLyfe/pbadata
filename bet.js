@@ -431,7 +431,9 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
         else if (legs.every(l => l.status !== 'open')) {
           const won = legs.filter(l => l.status === 'won');
           if (!won.length) { status = 'refunded'; payout = slip.stake; }
-          else { status = 'won'; payout = Math.min(MAX_PAYOUT, Math.floor(slip.stake * won.reduce((m, l) => m * l.mult, 1))); }
+          // A void pick (forfeit, tie, not played, player didn't play) comes off the slip, but the slip still
+          // pays its full amount as long as the rest hit. All picks void = the bet comes back.
+          else { status = 'won'; payout = Math.min(MAX_PAYOUT, Math.floor(slip.stake * (+slip.mult || won.reduce((m, l) => m * l.mult, 1)))); }
         }
         const oldPay = slip.status === 'won' || slip.status === 'refunded' ? (+slip.payout || 0) : 0;
         if (status === slip.status && payout === oldPay && JSON.stringify(legs) === JSON.stringify(list(slip.legs))) continue;
