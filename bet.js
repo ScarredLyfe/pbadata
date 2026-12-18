@@ -75,8 +75,11 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     const pending = S.flat.filter(g => !S.isDone(g));
     // Only playoff weeks that were posted with Post Round (the bot saves bot/postedWeeks/<season>/<week>).
     // Old games left in later weeks (like after the season was shortened) aren't playoff games.
-    const posted = get([...S.B, 'bot', 'postedWeeks', S.sid]) || {};
-    const poLeft = [...new Set(pending.filter(g => g.week > S.reg && posted[g.week]).map(g => g.week))].sort((a, b) => a - b);
+    // Real rounds: saved by Admin's Post Round (seasons/<id>/poPosted/<week>), or, for rounds posted before
+    // that existed, posted to Discord no earlier than the first playoff week was.
+    const posted = get([...S.B, 'bot', 'postedWeeks', S.sid]) || {}, po = S.season.poPosted || {}, first = posted[S.reg + 1];
+    const isRound = w => !!po[w] || !!(first && posted[w] && posted[w] >= first);
+    const poLeft = [...new Set(pending.filter(g => g.week > S.reg && isRound(g.week)).map(g => g.week))].sort((a, b) => a - b);
     if (S.season.playoffs && poLeft.length) {
       const names = {};
       poLeft.forEach(w => { names[w] = roundName(S, w - S.reg - 1); });
