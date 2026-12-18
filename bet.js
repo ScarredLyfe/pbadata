@@ -243,8 +243,8 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     const closesAt = time ? time - CLOSE_BEFORE : null;
     const hasBox = !!get([...B, 'boxscores', sid, String(g.week), String(g.gid)]);
     let open = true, why = null;
+    // (a statistician claiming the game doesn't close it: they just can't bet on it themselves)
     if (S.isDone(g) || raw.status === 'final') { open = false; why = 'Final'; }
-    else if (raw.claim) { open = false; why = 'Stats are being entered'; }
     else if (hasBox) { open = false; why = 'Stats are in'; }
     else if (closesAt && Date.now() >= closesAt) { open = false; why = 'Closed'; }
     return { time, closesAt, open, why, claim: raw.claim || null };
@@ -414,6 +414,9 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     }
     return 'void';
   }
+  // Every slip is worked out again from the games as they are now, so a fix on the website carries over:
+  // a game that's reset (wrong stats) puts its picks back to open and takes back what was paid, and the
+  // corrected score pays out again. The difference is added to (or taken from) the wallet.
   function settle(lg) {
     const B = baseOf(lg);
     const all = get([...B, 'betting']) || {};
@@ -422,8 +425,7 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
       const S = seasonInfo(B, sid);
       if (!S) continue;
       for (const slip of slipsOf(B, sid)) {
-        if (slip.status !== 'open') continue;
-        const legs = list(slip.legs).map(l => l.status === 'open' || !l.status ? Object.assign({}, l, { status: legResult(B, sid, S, l) }) : l);
+        const legs = list(slip.legs).map(l => Object.assign({}, l, { status: legResult(B, sid, S, l) }));
         let status = 'open', payout = 0;
         if (legs.some(l => l.status === 'lost')) status = 'lost';
         else if (legs.every(l => l.status !== 'open')) {
@@ -431,13 +433,13 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
           if (!won.length) { status = 'refunded'; payout = slip.stake; }
           else { status = 'won'; payout = Math.min(MAX_PAYOUT, Math.floor(slip.stake * won.reduce((m, l) => m * l.mult, 1))); }
         }
-        const legsChanged = JSON.stringify(legs) !== JSON.stringify(list(slip.legs));
-        if (status === 'open' && !legsChanged) continue;
+        const oldPay = slip.status === 'won' || slip.status === 'refunded' ? (+slip.payout || 0) : 0;
+        if (status === slip.status && payout === oldPay && JSON.stringify(legs) === JSON.stringify(list(slip.legs))) continue;
         set([...B, 'betting', sid, 'slips', slip.id], Object.assign({}, slip, { legs, status, payout, settledAt: status !== 'open' ? Date.now() : null }));
-        if (status === 'won' || status === 'refunded') {
+        if (payout !== oldPay) {
           const wp = [...B, 'betting', sid, 'wallets', slip.rid];
           const w = get(wp) || { coins: 0 };
-          set(wp, Object.assign({}, w, { coins: (+w.coins || 0) + payout }));
+          set(wp, Object.assign({}, w, { coins: (+w.coins || 0) + payout - oldPay }));
         }
         changed++;
       }
