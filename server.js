@@ -1,617 +1,1406 @@
-// PBA Sportsbook (PBA only, not PBCA): coins-only betting on the current series (or playoff round).
-// Everything that matters is worked out here on the data server, so nobody can change a line or a
-// limit from the website:
-//   • the board: every open game's lines (who wins, spread, total) and player props, with multipliers
-//   • slips: checked against every rule, then the coins are taken and the multipliers are locked in
-//   • settlement: every minute, slips on finished games are paid out (or refunded)
-// Saved per league at <league>/betting/<season>/:
-//   wallets/<robloxId> = { coins, lastRound, at }      slips/<id> = { id, rid, roundKey, legs, mult, stake, status, payout, at }
-// Turned on per season with seasons/<id>/betting = true (Admin → Accolades → Sportsbook).
-// Rules (see the "How It Works" tab): start 1,000 coins, +100 each new series / round, picks pay 1.10x–3.00x,
-// up to 4 picks a slip, 3 slips a series, 25% of your coins on one slip, 5,000 max payout, 50% of your coins a
-// series, bets close 1 hour before the game's time, forfeits / ties / not played / player didn't play = refund.
-const divPoints = require('./divPoints');
+// PBA data server — a drop-in replacement for the Firebase Realtime Database REST API,
+// built to run on Railway (same approach as laurb5data-production.up.railway.app).
+//
+// Supports:  GET / PUT / PATCH / POST / DELETE on  /<any/path>.json
+//            ?shallow=true, ?print=silent, X-Firebase-ETag + if-match conditional writes
+// Storage:   one JSON file on a Railway Volume, written atomically, with a .bak copy.
+// Security:  reads are public (like the old Firebase DB). Writes require a Discord token
+//            belonging to an admin listed in data/adminAccess (or a SUPER_ADMIN id).
+//            Only super admins may change data/adminAccess.
 
-const START = 1000, BONUS = 100, MAX_LEGS = 4, MAX_SLIPS = 3, SLIP_PCT = 0.25, ROUND_PCT = 0.5, MAX_PAYOUT = 5000;
-const MIN_X = 1.10, MAX_X = 3.00, EDGE = 0.93, MIN_STAKE = 10, NEW_PLAYER_MAX = 100, CLOSE_BEFORE = 60 * 60 * 1000;
-const K = 3;   // how many "games" the prior is worth when blending (about 5 games in, it's mostly this season)
-const HOME = 1;   // home court, in points
-const PROP_STATS = {
-  PTS: { label: 'Points', parts: ['pts'], step: 2 },
-  AST: { label: 'Assists', parts: ['ast'], step: 1 },
-  REB: { label: 'Rebounds', parts: ['reb'], step: 1 },
-  STL: { label: 'Steals', parts: ['stl'], step: 1, poisson: true },
-  BLK: { label: 'Blocks', parts: ['blk'], step: 1, poisson: true },
-  PR: { label: 'Pts + Reb', parts: ['pts', 'reb'], step: 2 },
-  PA: { label: 'Pts + Ast', parts: ['pts', 'ast'], step: 2 },
-  PRA: { label: 'Pts + Reb + Ast', parts: ['pts', 'reb', 'ast'], step: 3 },
-  DD: { label: 'Double-Double', parts: ['pts', 'reb', 'ast', 'stl', 'blk'], yesNo: true },
-};
-const list = v => Array.isArray(v) ? v.slice() : Object.keys(v || {}).sort((a, b) => a - b).map(k => v[k]);
-const has = v => v !== null && v !== undefined && v !== '';
-const r2 = x => Math.round(x * 100) / 100;
-const roman = n => { let s = ''; for (const [v, r] of [[10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']]) while (n >= v) { s += r; n -= v; } return s; };
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
 
-// Normal and Poisson chances.
-function phi(x) {   // standard normal CDF
-  const t = 1 / (1 + 0.2316419 * Math.abs(x));
-  const d = 0.3989423 * Math.exp(-x * x / 2);
-  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-  return x > 0 ? 1 - p : p;
+// ─────────────────────────── config ───────────────────────────
+const PORT = process.env.PORT || 8080;
+const DATA_DIR = process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const REQUIRE_AUTH = (process.env.REQUIRE_AUTH || 'true').toLowerCase() !== 'false';
+const SUPER_ADMIN_IDS = (process.env.SUPER_ADMIN_DISCORD_IDS || '613513131741937684')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const ADMIN_KEY = process.env.ADMIN_KEY || '';               // for curl backups/restores
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*').split(',').map(s => s.trim());
+const IMPORT_URL = process.env.FIREBASE_IMPORT_URL || '';    // one-time import when DB is empty
+const MAX_BODY = 25 * 1024 * 1024;
+
+// Roblox sign-in (OAuth 2.0). Set these in Railway → Variables.
+const ROBLOX_CLIENT_ID = process.env.ROBLOX_CLIENT_ID || '';
+const ROBLOX_CLIENT_SECRET = process.env.ROBLOX_CLIENT_SECRET || '';
+// Where this server lives publicly (Railway sets RAILWAY_PUBLIC_DOMAIN automatically).
+const PUBLIC_URL = (process.env.PUBLIC_URL ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN ? 'https://' + process.env.RAILWAY_PUBLIC_DOMAIN : '')).replace(/\/+$/, '');
+// Websites allowed to receive a login (comma-separated). Logins are only ever sent back to these.
+const SITE_ORIGINS = (process.env.SITE_ORIGINS || 'https://pbarblx.org,https://www.pbarblx.org')
+  .split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean);
+const SESSION_DAYS = Number(process.env.SESSION_DAYS || 30);
+
+// ─────────────────────────── storage ───────────────────────────
+fs.mkdirSync(DATA_DIR, { recursive: true });
+// Alt detection (alts.js): hashed networks/devices, VPN check and staff alerts, kept in alts.json.
+const alts = require('./alts')(DATA_DIR);
+let root = null;
+try {
+  if (fs.existsSync(DB_FILE)) root = clean(JSON.parse(fs.readFileSync(DB_FILE, 'utf8')));
+} catch (e) {
+  console.error('db.json unreadable, trying backup:', e.message);
+  try { root = clean(JSON.parse(fs.readFileSync(DB_FILE + '.bak', 'utf8'))); } catch { root = null; }
 }
-function poissonAtLeast(lambda, k) {   // P(X >= k)
-  if (k <= 0) return 1;
-  let term = Math.exp(-lambda), sum = term;
-  for (let i = 1; i < k; i++) { term *= lambda / i; sum += term; }
-  return Math.max(0, 1 - sum);
+
+let saveTimer = null;
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveNow, 200);
 }
-// Chance → multiplier. null = outside 1.10x–3.00x (that side isn't offered).
-const priceOf = p => { if (!(p > 0)) return null; const x = EDGE / p; return x < MIN_X || x > MAX_X ? null : r2(x); };
-const nearHalf = x => Math.round(x - 0.5) + 0.5;   // the closest .5: 26.3 → 26.5, 27.1 → 27.5
+function saveNow() {
+  clearTimeout(saveTimer); saveTimer = null;
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(root ?? null));
+  if (fs.existsSync(DB_FILE)) fs.copyFileSync(DB_FILE, DB_FILE + '.bak');
+  fs.renameSync(tmp, DB_FILE);
+}
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => { try { if (saveTimer) saveNow(); } finally { process.exit(0); } });
+}
 
-module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
-  const baseOf = lg => lg === 'pbca' ? ['leagues', 'pbca'] : [];
-
-  // ── The season's games, as the website sees them ──
-  function seasonInfo(B, sid) {
-    const season = get([...B, 'seasons', sid]);
-    if (!season) return null;
-    const schedule = get([...B, 'schedule', sid]) || {};
-    const series = divPoints.seriesOf(season);
-    const cfgWeeks = series.flatMap(s => s.weeks);
-    const reg = +season.regWeeks || (cfgWeeks.length ? Math.max(...cfgWeeks) : Infinity);
-    const flat = divPoints.flatten(schedule);
-    const raw = (w, gid) => (schedule[w] || {})[gid] || {};
-    const isDone = g => { const r = raw(g.week, g.gid); return r.status === 'final'; };
-    return { season, schedule, series, reg, flat, raw, isDone };
+// ─────────────────────── Firebase-style tree ops ───────────────────────
+// Internally everything is stored as plain objects (arrays become {"0":..,"1":..}),
+// nulls and empty objects are pruned — exactly like Firebase.
+function clean(v) {
+  if (v === null || v === undefined) return null;
+  if (Array.isArray(v)) v = Object.fromEntries(v.map((x, i) => [String(i), x]));
+  if (typeof v !== 'object') return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) {
+    const c = clean(x);
+    if (c !== null) out[k] = c;
   }
-
-  // What bets are open for.
-  //  • Playoffs (the season's Playoffs switch is on and a round was posted with Post Round): every posted
-  //    playoff game that isn't final, whatever round it's in. Slip limits and the +100 go by the earliest round
-  //    that still has a game to play.
-  //  • Regular season: the first series with a game that isn't final.
-  function currentRound(S) {
-    const pending = S.flat.filter(g => !S.isDone(g));
-    // Only playoff weeks that were posted with Post Round (the bot saves bot/postedWeeks/<season>/<week>).
-    // Old games left in later weeks (like after the season was shortened) aren't playoff games.
-    // Real rounds: saved by Admin's Post Round (seasons/<id>/poPosted/<week>), or, for rounds posted before
-    // that existed, posted to Discord no earlier than the first playoff week was.
-    const posted = get([...S.B, 'bot', 'postedWeeks', S.sid]) || {}, po = S.season.poPosted || {}, first = posted[S.reg + 1];
-    const isRound = w => !!po[w] || !!(first && posted[w] && posted[w] >= first);
-    const poLeft = [...new Set(pending.filter(g => g.week > S.reg && isRound(g.week)).map(g => g.week))].sort((a, b) => a - b);
-    if (S.season.playoffs && poLeft.length) {
-      const names = {};
-      poLeft.forEach(w => { names[w] = roundName(S, w - S.reg - 1); });
-      return { key: 'R' + poLeft[0], weeks: poLeft, names, name: poLeft.length === 1 ? names[poLeft[0]] : 'Playoffs', playoff: true };
+  return Object.keys(out).length ? out : null;
+}
+function getAt(node, segs) {
+  for (const s of segs) {
+    if (node === null || typeof node !== 'object' || !(s in node)) return null;
+    node = node[s];
+  }
+  return node;
+}
+function setAt(node, segs, value) {
+  if (!segs.length) return clean(value);
+  const [k, ...rest] = segs;
+  const obj = node && typeof node === 'object' ? { ...node } : {};
+  const child = setAt(obj[k], rest, value);
+  if (child === null) delete obj[k]; else obj[k] = child;
+  return Object.keys(obj).length ? obj : null;
+}
+// On the way out, convert integer-keyed objects back to arrays the way Firebase does.
+function shape(v) {
+  if (v === null || typeof v !== 'object') return v;
+  const keys = Object.keys(v);
+  const out = {};
+  for (const k of keys) out[k] = shape(v[k]);
+  if (keys.length && keys.every(k => /^(0|[1-9]\d{0,8})$/.test(k))) {
+    const max = Math.max(...keys.map(Number));
+    if (max < keys.length * 2) {
+      const arr = new Array(max + 1).fill(null);
+      for (const k of keys) arr[Number(k)] = out[k];
+      return arr;
     }
-    const regLeft = pending.filter(g => g.week <= S.reg).map(g => g.week);
-    if (!regLeft.length) return null;
-    const wk = Math.min(...regLeft);
-    const i = S.series.findIndex(s => s.weeks.includes(wk));
-    if (i >= 0) return { key: 'S' + i, index: i, weeks: S.series[i].weeks, name: `Series ${roman(i + 1)}`, playoff: false };
-    return { key: 'W' + wk, weeks: [wk], name: `Week ${wk}`, playoff: false };
   }
-  function roundName(S, r) {
-    const bk = get([...baseOfSeason(S), 'bracket', S.sid]) || {};
-    const teams = bk.mode === 'conference' ? (+bk.perConf || 4) * 2 : (+bk.teamCount || 8);
-    const rounds = Math.max(1, Math.round(Math.log2(Math.max(2, teams))));
-    const auto = rounds <= 1 ? ['Finals'] : rounds === 2 ? ['Semifinals', 'Finals'] : rounds === 3 ? ['Quarterfinals', 'Semifinals', 'Finals']
-      : rounds === 4 ? ['First Round', 'Quarterfinals', 'Semifinals', 'Finals'] : Array.from({ length: rounds }, (_, i) => i === rounds - 1 ? 'Finals' : i === rounds - 2 ? 'Semifinals' : i === rounds - 3 ? 'Quarterfinals' : 'Round ' + (i + 1));
-    const custom = list(bk.roundNames || [])[r];
-    return (custom && String(custom).trim()) || auto[r] || 'Round ' + (r + 1);
-  }
-  const baseOfSeason = S => S.B;
+  return out;
+}
+function etagOf(v) {
+  if (v === null) return 'null_etag';
+  return crypto.createHash('sha1').update(JSON.stringify(v)).digest('base64');
+}
+// Firebase-style push id (chronologically sortable)
+const PUSH_CHARS = '-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz';
+let lastPush = 0, lastRand = [];
+function pushId() {
+  let now = Date.now();
+  const dup = now === lastPush; lastPush = now;
+  let ts = '';
+  for (let i = 0; i < 8; i++) { ts = PUSH_CHARS[now % 64] + ts; now = Math.floor(now / 64); }
+  if (!dup) lastRand = Array.from({ length: 12 }, () => Math.floor(Math.random() * 64));
+  else { let i = 11; while (i >= 0 && lastRand[i] === 63) lastRand[i--] = 0; if (i >= 0) lastRand[i]++; }
+  return ts + lastRand.map(n => PUSH_CHARS[n]).join('');
+}
 
-  // ── Team strength: point differential per game (pulled toward 0 for few games), points for / against ──
-  function teamModel(S) {
-    const T = {}, margins = [], totals = [];
-    const t = c => T[c] || (T[c] = { n: 0, pd: 0, pf: 0, pa: 0 });
-    for (const g of S.flat) {
-      if (!g.final || g.forfeit || g.np || g.tie || g.dff || g.scoreA == null) continue;
-      const a = t(g.teamA), b = t(g.teamB);
-      a.n++; b.n++;
-      a.pd += g.scoreA - g.scoreB; b.pd += g.scoreB - g.scoreA;
-      a.pf += g.scoreA; a.pa += g.scoreB; b.pf += g.scoreB; b.pa += g.scoreA;
-      margins.push(g.scoreB - g.scoreA); totals.push(g.scoreA + g.scoreB);
-    }
-    const sd = (xs, d) => xs.length >= 5 ? Math.max(6, Math.sqrt(xs.reduce((s, x) => s + x * x, 0) / xs.length)) : d;
-    const mean = xs => xs.reduce((s, x) => s + x, 0) / (xs.length || 1);
-    const avgTotal = totals.length ? mean(totals) : 120;
-    const sdTotal = totals.length >= 5 ? Math.max(6, Math.sqrt(mean(totals.map(x => (x - avgTotal) ** 2)))) : 14;
-    return { T, sdMargin: sd(margins, 15), avgTotal, sdTotal };
-  }
-  function gameLines(M, home, away) {
-    const h = M.T[home] || { n: 0, pd: 0, pf: 0, pa: 0 }, a = M.T[away] || { n: 0, pd: 0, pf: 0, pa: 0 };
-    const rH = h.pd / (h.n + K), rA = a.pd / (a.n + K);
-    const m = (rH - rA) / 2 + HOME, s = M.sdMargin;
-    const half = M.avgTotal / 2;
-    const off = x => (x.pf + K * half) / (x.n + K), def = x => (x.pa + K * half) / (x.n + K);
-    const total = (off(h) + def(a)) / 2 + (off(a) + def(h)) / 2;
-    const pHome = phi(m / s);
-    // Who wins. A favorite under 1.10x = too lopsided: no "who wins", only the spread.
-    const rawH = EDGE / pHome, rawA = EDGE / (1 - pHome);
-    const ml = rawH < MIN_X || rawA < MIN_X ? null : { home: r2(Math.min(MAX_X, rawH)), away: r2(Math.min(MAX_X, rawA)) };
-    // Spread, from the home team's side: home covers when (home score − away score) + h > 0.
-    const h0 = -nearHalf(m);
-    const spread = [-2, -1, 0, 1, 2].map(k => {
-      const hh = h0 + k * 2, p = phi((m + hh) / s);
-      return { line: hh, main: k === 0, home: priceOf(p), away: priceOf(1 - p) };
-    }).filter(x => x.home || x.away);
-    const t0 = nearHalf(total);
-    const tot = [-2, -1, 0, 1, 2].map(k => {
-      const L = t0 + k * 4, p = 1 - phi((L - total) / M.sdTotal);
-      return { line: L, main: k === 0, over: priceOf(p), under: priceOf(1 - p) };
-    }).filter(x => x.line > 0 && (x.over || x.under));
-    return { ml, spread, total: tot, expMargin: r2(m), expTotal: r2(total), pHome: r2(pHome) };
-  }
-
-  // ── Players: game-by-game numbers this season and before, position averages ──
-  function playerModel(B, sid) {
-    const pdb = get([...B, 'data', 'playerdb']) || {};
-    const accounts = get(['accounts']) || {};
-    const posByRid = {};
-    for (const a of Object.values(accounts)) if (a && a.robloxId && a.position) posByRid[String(a.robloxId)] = a.position;
-    const posOf = pid => { const p = pdb[pid]; return (p && p.robloxId && posByRid[String(p.robloxId)]) || null; };
-    const seasons = get([...B, 'seasons']) || {};
-    const lines = {};   // pid → { cur: [rows], past: [rows] }
-    // Box scores of a season. Past seasons weigh less the older they are (last season 1, the one before 0.6, …).
-    // PBA also uses each player's PBCA games (matched by Roblox account) as history.
-    const byRid = {};
-    for (const [pid, p] of Object.entries(pdb)) if (p && p.robloxId) byRid[String(p.robloxId)] = pid;
-    const addBox = (base, s, cur, wt, mapPid) => {
-      const box = get([...base, 'boxscores', s]) || {}, sched = get([...base, 'schedule', s]) || {};
-      for (const [wk, games] of Object.entries(box)) for (const [gid, sides] of Object.entries(games || {})) {
-        const g = (sched[wk] || {})[gid] || {};
-        if (g.status !== 'final' || g.forfeit || g.tie) continue;
-        for (const side of ['teamA', 'teamB']) for (const [rawPid, r] of Object.entries((sides || {})[side] || {})) {
-          const pid = mapPid ? mapPid(rawPid) : rawPid;
-          if (!r || !pid) continue;
-          const row = { pts: +r.pts || 0, reb: +r.reb || 0, ast: +r.ast || 0, stl: +r.stl || 0, blk: +r.blk || 0, w: wt };
-          const L = lines[pid] || (lines[pid] = { cur: [], past: [] });
-          (cur ? L.cur : L.past).push(row);
-        }
+// ─────────────────────────── auth ───────────────────────────
+const tokenCache = new Map(); // sha(token) -> { id, exp }
+async function discordIdFromToken(token) {
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  const hit = tokenCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.id;
+  const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(8000) });
+  if (!r.ok) { tokenCache.delete(key); return null; }
+  const u = await r.json();
+  tokenCache.set(key, { id: u.id, exp: Date.now() + 10 * 60 * 1000 });
+  if (tokenCache.size > 500) tokenCache.delete(tokenCache.keys().next().value);
+  return u.id || null;
+}
+// ─────────── Admin permissions (LAU-style: per-section grants) ───────────
+// data/adminAccess/<discordId> = { name, sections: ['teams','stats',...] }
+// Super admins (SUPER_ADMIN_DISCORD_IDS, or a legacy role:'super') can do everything,
+// including managing access. Older role:'regular' records keep what they had before.
+const ALL_SECTIONS = ['teams', 'stats', 'schedule', 'seasons', 'bracket', 'accolades', 'applications'];
+// Two leagues share this server. PBA lives at the top of the database (as before); PBCA lives under
+// leagues/pbca/ with the same layout (data/teams, seasons, schedule, boxscores, …, its own admin list).
+// Roblox/Discord accounts are shared; each league has its own player profiles (team, stats).
+const LEAGUE_BASES = [[], ['leagues', 'pbca']];
+const LEAGUE_IDS = ['pbca'];
+function splitLeague(segs) {
+  if (segs[0] === 'leagues' && LEAGUE_IDS.includes(segs[1])) return { base: segs.slice(0, 2), rest: segs.slice(2) };
+  return { base: [], rest: segs };
+}
+function permsOf(discordId, base = []) {
+  if (!discordId) return null;
+  if (SUPER_ADMIN_IDS.includes(discordId)) return { super: true, sections: ALL_SECTIONS };
+  const rec = getAt(root, [...base, 'data', 'adminAccess', discordId]);
+  if (!rec) return null;
+  if (rec.role === 'super') return { super: true, sections: ALL_SECTIONS };
+  let sections = rec.sections;
+  if (sections && !Array.isArray(sections)) sections = Object.values(sections);
+  if (!sections && rec.role === 'regular') sections = ['stats', 'seasons'];
+  sections = (sections || []).filter(x => ALL_SECTIONS.includes(x));
+  return sections.length ? { super: false, sections } : null;
+}
+// Which section(s) allow writing to a path. null = super admin only.
+function sectionsForPath(segs) {
+  const [a, b] = segs;
+  if (a === 'data' && (b === 'teams' || b === 'structure')) return ['teams'];   // teams + conferences/divisions
+  if (a === 'teams') return ['teams'];                   // each season's own team list: teams/<seasonId>/<code>
+  if (a === 'schedule') return ['schedule', 'stats'];   // matchups (Schedule) and scores (Stats & Score)
+  // Which season is active (the one the Discord bots update) is the super admin's call only.
+  if (a === 'seasons' && segs.length >= 3 && segs[2] === 'active') return null;
+  if (a === 'seasons' && segs.length >= 3 && ['playoffs', 'poPosted'].includes(segs[2])) return ['seasons', 'schedule', 'stats', 'bracket'];
+  // A season's week count and series layout can be edited from Schedule / Series too.
+  if (a === 'seasons' && segs.length >= 3 && ['regWeeks', 'seriesConfig'].includes(segs[2])) return ['seasons', 'schedule'];
+  if (a === 'seasons') return ['seasons'];
+  if (a === 'bracket') return ['bracket'];
+  if (a === 'accolades' || a === 'awards') return ['accolades'];   // Awards + Player of the Series
+  if (a === 'boxscores') return ['stats'];                           // player box scores (Stats & Score)
+  if (a === 'statLogQueue') return ['stats'];                        // Import Stats logs for the bot's Game Logs channel
+  if (a === 'applications') return ['applications'];                // staff application forms (the Discord bot's panel)
+  return null; // data/adminAccess, data/playerdb, accounts, the root, anything else
+}
+function allowed(perms, segs) {
+  if (perms.super) return true;
+  if (!segs.length) return false;
+  const need = sectionsForPath(segs);
+  return !!need && need.some(x => perms.sections.includes(x));
+}
+// ─────────── Active seasons ───────────
+// seasons/<id>/active marks the season the Discord bots update (one per league). Seasons that
+// aren't active are locked: only the super admin can change them or anything that belongs to
+// them (scores, stats, bracket, awards, teams, rosters). Checked by comparing the data before
+// and after a write, so it covers every way of writing (PUT, PATCH, whole-collection saves…).
+const SEASON_OWNED = ['schedule', 'boxscores', 'bracket', 'awards', 'accolades', 'teams', 'rosters'];
+const sameJSON = (a, b) => JSON.stringify(a == null ? null : a) === JSON.stringify(b == null ? null : b);
+function seasonLockError(before, after, base) {
+  const oS = getAt(before, [...base, 'seasons']) || {}, nS = getAt(after, [...base, 'seasons']) || {};
+  for (const sid of new Set([...Object.keys(oS), ...Object.keys(nS)])) {
+    const o = oS[sid], n = nS[sid];
+    if (!!(o && o.active) !== !!(n && n.active)) return 'Only the super admin can change which season is active';
+    if (o && !o.active) {
+      const label = o.label || o.name || sid;
+      if (!sameJSON(o, n)) return `${label} isn't the active season, so it's locked`;
+      for (const c of SEASON_OWNED) {
+        if (!sameJSON(getAt(before, [...base, c, sid]), getAt(after, [...base, c, sid]))) return `${label} isn't the active season, so it's locked`;
       }
+    }
+  }
+  return null;
+}
+
+// Only the owner can make someone a super admin, change a super admin, or remove one.
+// (Other super admins can still add, change and remove regular admins.)
+const OWNER_ID = (process.env.OWNER_DISCORD_ID || '613513131741937684').trim();
+function superAdminError(before, after, base, writerId) {
+  if (writerId === OWNER_ID) return null;
+  const o = getAt(before, [...base, 'data', 'adminAccess']) || {}, n = getAt(after, [...base, 'data', 'adminAccess']) || {};
+  for (const id of new Set([...Object.keys(o), ...Object.keys(n)])) {
+    const wasSuper = o[id] && o[id].role === 'super', isSuper = n[id] && n[id].role === 'super';
+    if ((wasSuper || isSuper) && !sameJSON(o[id], n[id])) return 'Only the owner can add, change or remove a super admin';
+  }
+  return null;
+}
+
+// Locked games (schedule/<season>/<week>/<game>.locked, set by the super admin) can't be changed
+// by anyone else: not the score, the stats, or the lock itself.
+function gameLockError(before, after, base) {
+  const oS = getAt(before, [...base, 'schedule']) || {}, nS = getAt(after, [...base, 'schedule']) || {};
+  const keys = (a, b) => [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])];
+  for (const sid of keys(oS, nS)) for (const wk of keys(oS[sid], nS[sid])) {
+    const ow = (oS[sid] || {})[wk] || {}, nw = (nS[sid] || {})[wk] || {};
+    for (const gid of keys(ow, nw)) {
+      const o = ow[gid], n = nw[gid];
+      // Ties (Stats & Scores → Mark as Tie) are super admin only, both marking one and undoing it.
+      if (!!(o && o.tie) !== !!(n && n.tie)) return 'Only the super admin can mark a game as a tie or undo one.';
+      if (!(o && o.locked) && !(n && n.locked)) continue;
+      const box = r => getAt(r, [...base, 'boxscores', sid, wk, gid]);
+      if (!sameJSON(o, n) || !sameJSON(box(before), box(after))) return 'That game is locked. Only the super admin can change it.';
+    }
+  }
+  return null;
+}
+
+async function authorizeWrite(req, url, affectedPaths) {
+  const keyGiven = req.headers['x-admin-key'] || url.searchParams.get('auth');
+  if (ADMIN_KEY && keyGiven === ADMIN_KEY) return null; // full access
+  if (!REQUIRE_AUTH) return null;
+  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+  if (!m) return [401, 'Sign in required'];
+  let id;
+  if (m[1].startsWith('pba:')) {
+    // Signed in on the website (Roblox) with a linked Discord: use that Discord ID, no second login.
+    const sess = sessions[crypto.createHash('sha256').update(m[1].slice(4)).digest('hex')];
+    const acct = sess && !sess.relink && sess.exp >= Date.now() && getAt(root, ['accounts', String(sess.robloxId)]);
+    id = acct && acct.discordId ? String(acct.discordId) : null;
+  } else {
+    try { id = await discordIdFromToken(m[1]); } catch { return [503, 'Could not reach Discord to verify login']; }
+  }
+  if (!id) return [401, 'Login expired'];
+  // Each league has its own admins: check the path against that league's admin list.
+  req.writer = { id, limitedBases: [] };   // leagues where this person is NOT a super admin
+  for (const segs of affectedPaths) {
+    const { base, rest } = splitLeague(segs);
+    const perms = permsOf(id, base);
+    if (!perms) return [403, 'Not an admin' + (base.length ? ' for ' + base[1].toUpperCase() : '')];
+    if (!allowed(perms, rest)) return [403, "You don't have permission to change that"];
+    if (!perms.super && !req.writer.limitedBases.some(b => b.join('/') === base.join('/'))) req.writer.limitedBases.push(base);
+  }
+  return null;
+}
+
+// ─────────────────────── Roblox sign-in ───────────────────────
+// Sessions are kept in their own file (NOT in db.json, which anyone can read).
+const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
+let sessions = {};
+try { if (fs.existsSync(SESSIONS_FILE)) sessions = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')) || {}; } catch { sessions = {}; }
+let sessTimer = null;
+function saveSessions() {
+  clearTimeout(sessTimer);
+  sessTimer = setTimeout(() => {
+    const now = Date.now();
+    for (const [k, v] of Object.entries(sessions)) if (!v || v.exp < now) delete sessions[k];
+    const tmp = SESSIONS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(sessions));
+    fs.renameSync(tmp, SESSIONS_FILE);
+  }, 200);
+}
+const pendingLogins = new Map(); // state -> { verifier, returnTo, exp }
+function b64url(buf) { return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function safeReturn(raw) {
+  try {
+    const u = new URL(raw);
+    const origin = u.origin;
+    const local = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    if (SITE_ORIGINS.includes(origin) || local) { u.hash = ''; return u.toString(); }
+  } catch {}
+  return SITE_ORIGINS[0] ? SITE_ORIGINS[0] + '/' : null;
+}
+function redirect(res, to) { res.writeHead(302, { Location: to, 'Cache-Control': 'no-store' }); res.end(); }
+function callbackUrl(req) {
+  return (PUBLIC_URL || ('https://' + req.headers.host)) + '/auth/roblox/callback';
+}
+function publicUser(rec) {
+  return { robloxId: rec.robloxId, username: rec.username, displayName: rec.displayName, avatar: rec.avatar || '', createdAt: rec.createdAt || null,
+    lastSyncAt: rec.lastSyncAt || null, nextSyncAt: rec.lastSyncAt ? rec.lastSyncAt + SYNC_COOLDOWN_MS : null,
+    discordId: rec.discordId || null, discordUsername: rec.discordUsername || '', discordGlobalName: rec.discordGlobalName || '', discordAvatar: rec.discordAvatar || '',
+    position: rec.position || null };
+}
+// The signed-in player's session from "Authorization: Bearer <session token>".
+function fmtWait(ms) {
+  const mins = Math.max(1, Math.ceil(ms / 60000)), h = Math.floor(mins / 60), m = mins % 60;
+  return h ? h + 'h' + (m ? ' ' + m + 'm' : '') : m + 'm';
+}
+function sessionOf(req) {
+  const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+  const key = m ? crypto.createHash('sha256').update(m[1]).digest('hex') : '';
+  const sess = key && sessions[key];
+  return sess && !sess.relink && sess.exp >= Date.now() ? sess : null;
+}
+// Roblox profile sync (username / display name / avatar): once per 24 hours per account.
+// The cooldown is stored on the account on the server, so another browser or tab can't skip it.
+const SYNC_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+// A Roblox user's profile bio, for the About/Bio code check. Roblox stopped sending "description" from
+// users.roblox.com/v1/users/<id> (late 2026), so every source is tried and their text is joined:
+//   1. that old endpoint (in case it comes back),
+//   2. Open Cloud users/<id> "about" (needs ROBLOX_API_KEY in the server .env, any Open Cloud key works),
+//   3. the profile service the roblox.com profile page itself uses.
+// Throws only when none of them could be reached.
+async function robloxBio(robloxId) {
+  const id = encodeURIComponent(String(robloxId));
+  const texts = [];
+  let reached = 0;
+  const grab = (v, depth = 0) => {   // every "description" / "about" / "bio" string anywhere in a reply
+    if (!v || typeof v !== 'object' || depth > 8) return;
+    for (const [k, x] of Object.entries(v)) {
+      if (typeof x === 'string' && /^(description|about|bio)$/i.test(k) && x.trim()) texts.push(x);
+      else if (x && typeof x === 'object') grab(x, depth + 1);
+    }
+  };
+  const tries = [
+    () => fetch('https://users.roblox.com/v1/users/' + id, { signal: AbortSignal.timeout(8000) }),
+    process.env.ROBLOX_API_KEY ? () => fetch('https://apis.roblox.com/cloud/v2/users/' + id, { headers: { 'x-api-key': process.env.ROBLOX_API_KEY }, signal: AbortSignal.timeout(8000) }) : null,
+    () => fetch('https://apis.roblox.com/profile-platform-api/v1/profiles/get', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profileId: String(robloxId), profileType: 'User', components: [{ component: 'About' }] }), signal: AbortSignal.timeout(8000) }),
+  ].filter(Boolean);
+  const results = await Promise.allSettled(tries.map(async (t, i) => {
+    const r = await t();
+    if (!r.ok) { console.log(`[code-check] bio source ${i + 1} answered ${r.status}`); return; }
+    reached++;
+    grab(await r.json().catch(() => null));
+  }));
+  if (!reached && results.length) throw new Error('Roblox unreachable');
+  return [...new Set(texts)].join('\n');
+}
+
+async function fetchRobloxProfile(robloxId) {
+  const id = encodeURIComponent(robloxId);
+  const u = await fetch('https://users.roblox.com/v1/users/' + id, { signal: AbortSignal.timeout(8000) });
+  if (!u.ok) throw new Error('Roblox user lookup failed (' + u.status + ')');
+  const info = await u.json();
+  let avatar = '';
+  try {
+    const t = await fetch('https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=' + id + '&size=150x150&format=Png&isCircular=false', { signal: AbortSignal.timeout(8000) });
+    const tj = t.ok ? await t.json() : null;
+    const d = tj && tj.data && tj.data[0];
+    if (d && d.state === 'Completed' && d.imageUrl) avatar = d.imageUrl;
+  } catch {}
+  return { username: info.name || '', displayName: info.displayName || info.name || '', avatar };
+}
+// Apply a fresh Roblox username / display name / avatar to the account and its player profile.
+function applyRobloxProfile(rid, prof) {
+  const acct = getAt(root, ['accounts', rid]) || {};
+  const next = Object.assign({}, acct, { lastSyncAt: Date.now() });
+  if (prof.username) next.username = prof.username;
+  if (prof.displayName) next.displayName = prof.displayName;
+  if (prof.avatar) next.avatar = prof.avatar;
+  root = setAt(root, ['accounts', rid], next);
+  ensurePlayerRecord(next);   // keeps the profile's name and @username in step
+  scheduleSave();
+  return next;
+}
+// Automatic Roblox sync: every 3 hours (and a minute after the server starts), every linked
+// account's username, display name and avatar are checked with Roblox, 100 accounts per request
+// (users.roblox.com/v1/users and the avatar-headshot batch, both public, no key). A changed name
+// updates the account and its player profiles in both leagues, so nobody has to press Sync.
+// This doesn't touch the Sync button's cooldown.
+const AUTO_SYNC_MS = 3 * 60 * 60 * 1000;
+let autoSyncing = false;
+async function autoSyncRoblox() {
+  if (autoSyncing || !root) return;
+  autoSyncing = true;
+  let renamed = 0, avatars = 0;
+  try {
+    const accts = getAt(root, ['accounts']) || {};
+    const ids = Object.keys(accts).filter(k => /^\d+$/.test(k) && accts[k] && accts[k].robloxId);
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      let users = [];
+      try {
+        const r = await fetch('https://users.roblox.com/v1/users', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userIds: batch.map(Number), excludeBannedUsers: false }), signal: AbortSignal.timeout(15000) });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        users = ((await r.json()) || {}).data || [];
+      } catch (e) { console.error('[roblox auto-sync] name lookup failed:', e.message); continue; }
+      const thumbs = {};
+      try {
+        const t = await fetch('https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=' + batch.join(',') + '&size=150x150&format=Png&isCircular=false', { signal: AbortSignal.timeout(15000) });
+        const tj = t.ok ? await t.json() : null;
+        for (const d of (tj && tj.data) || []) if (d && d.state === 'Completed' && d.imageUrl) thumbs[String(d.targetId)] = d.imageUrl;
+      } catch {}
+      for (const u of users) {
+        const rid = String(u.id);
+        const acct = getAt(root, ['accounts', rid]);
+        if (!acct) continue;
+        const next = Object.assign({}, acct);
+        let nameChanged = false;
+        if (u.name && u.name !== acct.username) { next.username = u.name; nameChanged = true; }
+        if (u.displayName && u.displayName !== acct.displayName) { next.displayName = u.displayName; nameChanged = true; }
+        const avChanged = !!thumbs[rid] && thumbs[rid] !== acct.avatar;
+        if (avChanged) next.avatar = thumbs[rid];
+        if (!nameChanged && !avChanged) continue;
+        root = setAt(root, ['accounts', rid], next);
+        if (nameChanged) { ensurePlayerRecord(next); renamed++; } else avatars++;
+      }
+      if (i + 100 < ids.length) await new Promise(r => setTimeout(r, 1500));   // be gentle with Roblox
+    }
+    if (renamed || avatars) { scheduleSave(); console.log(`[roblox auto-sync] ${renamed} name change(s), ${avatars} new avatar(s)`); }
+  } catch (e) { console.error('[roblox auto-sync] failed:', e.message); }
+  finally { autoSyncing = false; }
+}
+
+const DISCORD_FIELDS = ['discordId', 'discordUsername', 'discordGlobalName', 'discordAvatar', 'discordLinkedAt'];
+// Copy (or clear, with null) a player's Discord link onto their account and player profile.
+function setDiscord(robloxId, d) {
+  const rid = String(robloxId);
+  DISCORD_FIELDS.forEach(f => { root = setAt(root, ['accounts', rid, f], d ? (d[f] ?? null) : null); });
+  for (const B of LEAGUE_BASES) {
+    const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+    const pkey = Object.keys(db).find(k => String((db[k] || {}).robloxId || '') === rid);
+    if (pkey) ['discordId', 'discordUsername'].forEach(f => { root = setAt(root, [...B, 'data', 'playerdb', pkey, f], d ? (d[f] ?? null) : null); });
+  }
+  scheduleSave();
+}
+
+// Finish a Roblox sign-in / sign-up once we know the Roblox account (from Roblox's sign-in page,
+// or from the backup "code in your About" check). info: { preferred_username, name, picture }.
+// Returns { error } or { token, relinked, su }.
+async function finishRobloxLogin(req, pending, robloxId, info, opts = {}) {
+  const E = error => ({ error });
+  // Save / update the player's public account record.
+  const prev = getAt(root, ['accounts', robloxId]) || {};
+  // Sign-up step 5 (Discord already linked in step 3, alt check passed in step 4).
+  const su = pending.signup ? signupOf(pending.signup) : null;
+  if (pending.signup && (!su || !su.checked)) return E('Your sign-up expired. Start again from Link Discord.');
+  if (!su && !prev.robloxId) return E('New here? Start by linking your Discord account.');
+  if (su && prev.discordId && String(prev.discordId) !== su.discord.discordId)
+    return E('That Roblox account is already linked to a different Discord account. Sign in with that Discord instead.');
+  if (su) {
+    const accts = getAt(root, ['accounts']) || {};
+    if (Object.keys(accts).some(k => k !== robloxId && String((accts[k] || {}).discordId || '') === su.discord.discordId))
+      return E('That Discord account is already linked to another player.');
+  }
+  const ip = alts.clientIp(req);
+  // New accounts only; skipped for people staff let through with /vpn_allow.
+  if (!prev.robloxId && !(su && alts.vpnAllowed(su.discord.discordId)) && (await alts.vpnCheck(ip)).vpn) return E(VPN_MSG);
+  // Signing in always takes the Roblox name/avatar Roblox just sent (it costs nothing extra), so a
+  // name change shows as soon as they sign in. The Sync button's 24-hour cooldown only restarts when
+  // a sync was due anyway, so signing out and back in doesn't reset it.
+  // (opts.fresh: the code-in-About check just read their profile from Roblox.)
+  const fresh = opts.fresh || !prev.robloxId || !prev.lastSyncAt || Date.now() - prev.lastSyncAt >= SYNC_COOLDOWN_MS;
+  const rec = {
+    robloxId,
+    username: (info.preferred_username || info.nickname) || prev.username || '',
+    displayName: (info.name || info.nickname) || prev.displayName || '',
+    avatar: info.picture || prev.avatar || '',
+    lastSyncAt: fresh ? Date.now() : prev.lastSyncAt,
+    createdAt: prev.createdAt || Date.now(),
+    lastLogin: Date.now(),
+    acceptedTermsVersion: pending.legalVersion,
+    acceptedTermsAt: Date.now(),
+  };
+  DISCORD_FIELDS.forEach(f => { if (prev[f] != null) rec[f] = prev[f]; });
+  if (prev.position) rec.position = prev.position;   // the position they picked on their profile
+  if (su && !prev.discordId) Object.assign(rec, su.discord);   // the Discord from step 3
+  // Linking a new Roblox account after unlinking: move the existing player profile over
+  // instead of creating a second one (avoids a stale duplicate under the old name).
+  let relinked = false;
+  if (pending.relink) {
+    const r = relinkPlayer(pending.relink, rec);
+    if (r.error) return E(r.error);
+    relinked = r.ok;
+  }
+  root = setAt(root, ['accounts', robloxId], rec);
+  ensurePlayerRecord(rec);
+  if (su) {
+    setDiscord(robloxId, su.discord);   // also puts it on the player profiles
+    signups.delete(crypto.createHash('sha256').update(pending.signup).digest('hex'));
+  }
+  try { mergeStaleProfiles(); } catch (e) { console.error('Profile merge failed:', e.message); }
+  scheduleSave();
+  alts.record(altKey(rec), ip, pending.device || (su && su.device), su && !prev.robloxId ? 'signup' : 'signin');
+
+  const token = newSession(robloxId);
+  return { token, relinked, su };
+}
+
+// ── Sign-up (Discord first) ──
+// Step 3 links Discord (/auth/signup/discord), step 4 is the alt/VPN check (/auth/signup/check),
+// step 5 links Roblox (/auth/roblox/start?signup=…). A Discord that already has an account signs
+// straight in. Pending sign-ups live in memory for 30 minutes.
+const signups = new Map();   // sha(token) -> { discord, checked, device, exp }
+const codeLogins = new Map();   // sha(token) -> { robloxId, code, signup, relink, legalVersion, device, tries, exp } (backup Roblox link)
+const altKey = acct => acct && acct.discordId ? 'd:' + acct.discordId : acct && acct.robloxId ? 'r:' + acct.robloxId : null;
+function discordFields(d) {
+  const avatar = d.avatar
+    ? `https://cdn.discordapp.com/avatars/${d.id}/${d.avatar}.${String(d.avatar).startsWith('a_') ? 'gif' : 'png'}?size=256`
+    : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(d.id) >> 22n) % 6}.png`;
+  return { discordId: String(d.id), discordUsername: d.username || '', discordGlobalName: d.global_name || '', discordAvatar: avatar, discordLinkedAt: Date.now() };
+}
+async function discordUser(dtoken) {
+  const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + dtoken }, signal: AbortSignal.timeout(8000) });
+  if (!r.ok) return null;
+  const d = await r.json();
+  return d && /^\d+$/.test(String(d.id || '')) ? d : null;
+}
+function newSession(robloxId) {
+  const token = b64url(crypto.randomBytes(32));
+  sessions[crypto.createHash('sha256').update(token).digest('hex')] = { robloxId, exp: Date.now() + SESSION_DAYS * 86400000 };
+  saveSessions();
+  return token;
+}
+const signupOf = t => { const s = t && signups.get(crypto.createHash('sha256').update(String(t)).digest('hex')); return s && s.exp >= Date.now() ? s : null; };
+const VPN_MSG = 'It looks like you\'re using a VPN or proxy. Turn it off, then try again.';
+
+async function handleAuth(req, res, url) {
+  // Team card on the website: promote / demote (Owner), release (Owner or coach).
+  // Saved for that league's Discord bot at <league>/bot/teamreq/<id>; the bot checks in Discord
+  // that they really own the team, does it, and writes the result back on the request.
+  if (url.pathname === '/auth/team/request' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Sign in first.' });
+    const acct = getAt(root, ['accounts', String(sess.robloxId)]);
+    if (!acct || !acct.discordId) return send(res, 403, { error: 'Link your Discord account first.' });
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    const lg = body.league === 'pbca' ? 'pbca' : 'pba';
+    const B = lg === 'pbca' ? ['leagues', 'pbca'] : [];
+    const type = String(body.type || '');
+    if (!['promote', 'demote', 'release'].includes(type)) return send(res, 400, { error: 'Unknown request' });
+    const id_ = v => (typeof v === 'string' || typeof v === 'number') && /^[\w-]{1,64}$/.test(String(v)) ? String(v) : null;
+    const reqRec = { status: 'pending', at: Date.now(), type, by: String(acct.discordId), byRoblox: String(sess.robloxId), teamCode: id_(body.teamCode) };
+    reqRec.target = id_(body.target);
+    if (!reqRec.target) return send(res, 400, { error: 'Pick a player.' });
+    if (type === 'promote') reqRec.position = ['coach_1', 'coach_2'].includes(body.position) ? body.position : 'coach_1';
+    // At most 5 waiting requests per person (stops spam).
+    const waiting = Object.values(getAt(root, [...B, 'bot', 'teamreq']) || {}).filter(x => x && x.by === reqRec.by && x.status === 'pending').length;
+    if (waiting >= 5) return send(res, 429, { error: 'Slow down: wait for your last changes to finish.' });
+    const id = pushId();
+    reqRec.id = id;
+    root = setAt(root, [...B, 'bot', 'teamreq', id], reqRec);
+    scheduleSave();
+    return send(res, 200, { id });
+  }
+  // Bracket Challenge: a signed-in player submits a playoff bracket. Up to 3 per player, and a
+  // submitted bracket can't be changed. Open only while the season's playoffs are on and before any playoff game is final.
+  // Saved at <league>/picks/<season>/<robloxId> = { robloxId, discordId, name, avatar, brackets: [{ picks: { "round-match": team }, at }] }.
+  // A player picks their position on their profile (Customize tab): G, F or C (null clears it).
+  // Saved on their account (accounts/<robloxId>/position), so it's the same in PBA and PBCA.
+  if (url.pathname === '/auth/position' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Sign in first.' });
+    const rid = String(sess.robloxId);
+    const acct = getAt(root, ['accounts', rid]);
+    if (!acct) return send(res, 401, { error: 'Sign in first.' });
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    const pos = body.position == null || body.position === '' ? null : String(body.position).toUpperCase();
+    if (pos !== null && !['G', 'F', 'C'].includes(pos)) return send(res, 400, { error: 'Pick G, F or C.' });
+    root = setAt(root, ['accounts', rid, 'position'], pos);
+    scheduleSave();
+    return send(res, 200, publicUser(getAt(root, ['accounts', rid])));
+  }
+
+  if (url.pathname === '/auth/picks' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Sign in first.' });
+    const acct = getAt(root, ['accounts', String(sess.robloxId)]);
+    if (!acct) return send(res, 401, { error: 'Sign in first.' });
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'Bad request' }); }
+    const B = body.league === 'pbca' ? ['leagues', 'pbca'] : [];
+    const sid = String(body.sid || '');
+    if (!/^[\w-]{1,64}$/.test(sid)) return send(res, 400, { error: 'Bad season' });
+    const season = getAt(root, [...B, 'seasons', sid]);
+    if (!season || !season.playoffs) return send(res, 403, { error: 'Brackets open when the playoffs start.' });
+    const cfgWeeks = (Array.isArray(season.seriesConfig) ? season.seriesConfig : Object.values(season.seriesConfig || {}))
+      .flatMap(x => (Array.isArray(x && x.weeks) ? x.weeks : Object.values((x && x.weeks) || {})).map(Number));
+    const regWeeks = +season.regWeeks || (cfgWeeks.length ? Math.max(...cfgWeeks) : Infinity);
+    const sched = getAt(root, [...B, 'schedule', sid]) || {};
+    const started = season.picksLocked || Object.keys(sched).some(w => +w > regWeeks && Object.values(sched[w] || {}).some(g => g && g.status === 'final'));
+    if (started) return send(res, 403, { error: 'Picks are locked. The playoffs already started.' });
+    const picks = {};
+    for (const [k, v] of Object.entries(body.picks || {}).slice(0, 128)) {
+      if (/^\d{1,2}-\d{1,3}$/.test(k) && typeof v === 'string' && /^[\w-]{1,32}$/.test(v)) picks[k] = v;
+    }
+    if (!Object.keys(picks).length) return send(res, 400, { error: 'Make your picks first.' });
+    const path = [...B, 'picks', sid, String(sess.robloxId)];
+    const old = getAt(root, path) || {};
+    // Older saves kept one bracket in "picks"; that counts as bracket 1.
+    const brackets = (Array.isArray(old.brackets) ? old.brackets : Object.values(old.brackets || {})).filter(b => b && b.picks);
+    if (!brackets.length && old.picks && Object.keys(old.picks).length) brackets.push({ picks: old.picks, at: old.at || Date.now() });
+    if (brackets.length >= 3) return send(res, 403, { error: 'You already made 3 brackets, that\'s the max.' });
+    const same = b => { const a = b.picks || {}, ka = Object.keys(a); return ka.length === Object.keys(picks).length && ka.every(k => a[k] === picks[k]); };
+    if (brackets.some(same)) return send(res, 400, { error: 'You already submitted this exact bracket.' });
+    brackets.push({ picks, at: Date.now() });
+    const rec = { robloxId: String(sess.robloxId), discordId: acct.discordId ? String(acct.discordId) : null,
+      name: acct.displayName || acct.username || 'Player', username: acct.username || null, avatar: acct.avatar || '', brackets };
+    root = setAt(root, path, rec);
+    scheduleSave();
+    return send(res, 200, { ok: true, count: brackets.length });
+  }
+  // Sign-up step 3: Discord. Existing account → signed in. New → a sign-up token for steps 4 and 5.
+  if (url.pathname === '/auth/signup/discord' && req.method === 'POST') {
+    let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    const dtoken = body && String(body.discordToken || '');
+    if (!dtoken) return send(res, 400, { error: 'Missing Discord token' });
+    let d; try { d = await discordUser(dtoken); } catch { return send(res, 503, { error: 'Could not reach Discord, please try again' }); }
+    if (!d) return send(res, 400, { error: 'Discord sign-in expired, please try again' });
+    const device = alts.okDevice(body.device) ? body.device : null;
+    const accts = getAt(root, ['accounts']) || {};
+    const rid = Object.keys(accts).find(k => String((accts[k] || {}).discordId || '') === String(d.id));
+    if (rid) {
+      // Returning player: sign in with Discord.
+      root = setAt(root, ['accounts', rid, 'lastLogin'], Date.now()); scheduleSave();
+      alts.record('d:' + d.id, alts.clientIp(req), device, 'signin');
+      return send(res, 200, { session: newSession(rid), user: publicUser(getAt(root, ['accounts', rid])) });
+    }
+    const token = b64url(crypto.randomBytes(24));
+    signups.set(crypto.createHash('sha256').update(token).digest('hex'), { discord: discordFields(d), device, checked: false, exp: Date.now() + 30 * 60 * 1000 });
+    for (const [k, v] of signups) if (v.exp < Date.now()) signups.delete(k);
+    const f = discordFields(d);
+    return send(res, 200, { signup: token, discord: { username: f.discordUsername, globalName: f.discordGlobalName, avatar: f.discordAvatar } });
+  }
+  // Sign-up step 4: alt detection. Refuses VPNs; flags shared networks/devices for staff (never shown here).
+  if (url.pathname === '/auth/signup/check' && req.method === 'POST') {
+    let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    const su = signupOf(body && body.signup);
+    if (!su) return send(res, 401, { error: 'Your sign-up expired. Link Discord again.', expired: true });
+    const ip = alts.clientIp(req);
+    if (!alts.vpnAllowed(su.discord.discordId) && (await alts.vpnCheck(ip)).vpn) return send(res, 403, { error: VPN_MSG, vpn: true });
+    if (alts.okDevice(body.device)) su.device = body.device;
+    alts.record('d:' + su.discord.discordId, ip, su.device, 'signup');
+    su.checked = true;
+    return send(res, 200, { ok: true });
+  }
+
+  // Backup way to link Roblox, for players Roblox won't let use its sign-in page (under-13 accounts,
+  // or a country's minimum age): put a code from the site in your Roblox profile's About, then
+  // press Verify. Only the account's owner can edit its About, so that proves it's theirs.
+  //   POST /auth/roblox/code/start { username, signup, relink, agree, v, device } → { token, code, user }
+  //   POST /auth/roblox/code/check { token } → { session, relinked, isNew } once the code is in the About.
+  if (url.pathname === '/auth/roblox/code/start' && req.method === 'POST') {
+    let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    const username = String((body && body.username) || '').trim().replace(/^@/, '');
+    if (!/^[A-Za-z0-9_]{3,20}$/.test(username)) return send(res, 400, { error: 'Enter a valid Roblox username.' });
+    const agreed = String(body.agree || '').split(',');
+    const legalVersion = String(body.v || '').slice(0, 20);
+    if (!agreed.includes('terms') || !agreed.includes('privacy') || !legalVersion) return send(res, 400, { error: 'Please accept the Terms of Use and Privacy Policy first.' });
+    const signup = String(body.signup || '').slice(0, 100);
+    const su = signup ? signupOf(signup) : null;
+    if (signup && (!su || !su.checked)) return send(res, 401, { error: 'Your sign-up expired. Start again from Link Discord.', expired: true });
+    let user;
+    try {
+      const r = await fetch('https://users.roblox.com/v1/usernames/users', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ usernames: [username], excludeBannedUsers: true }), signal: AbortSignal.timeout(8000) });
+      const j = r.ok ? await r.json() : null;
+      user = j && j.data && j.data[0];
+    } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
+    if (!user || !user.id) return send(res, 404, { error: 'No Roblox account has that username.' });
+    // Words only: Roblox's filter often hides numbers in an About with ####.
+    const words = ['hoop', 'dunk', 'court', 'rim', 'swish', 'assist', 'rebound', 'layup', 'buzzer', 'jumper', 'crossover', 'baseline',
+      'paint', 'arena', 'bench', 'tipoff', 'dribble', 'pivot', 'screen', 'triple', 'block', 'steal', 'pass', 'net'];
+    const pick = () => words[crypto.randomInt(words.length)];
+    const code = `${pick()} ${pick()} ${pick()} ${pick()} ${pick()}`;
+    const token = b64url(crypto.randomBytes(24));
+    codeLogins.set(crypto.createHash('sha256').update(token).digest('hex'), {
+      robloxId: String(user.id), code, legalVersion, signup, relink: String(body.relink || '').slice(0, 100),
+      device: alts.okDevice(body.device) ? body.device : null, tries: 0, exp: Date.now() + 20 * 60 * 1000,
+    });
+    for (const [k, v] of codeLogins) if (v.exp < Date.now()) codeLogins.delete(k);
+    return send(res, 200, { token, code, user: { id: String(user.id), username: user.name, displayName: user.displayName || user.name } });
+  }
+  if (url.pathname === '/auth/roblox/code/check' && req.method === 'POST') {
+    let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    const key = crypto.createHash('sha256').update(String((body && body.token) || '')).digest('hex');
+    const pend = codeLogins.get(key);
+    if (!pend || pend.exp < Date.now()) { codeLogins.delete(key); return send(res, 410, { error: 'This code expired. Get a new one.', expired: true }); }
+    if (++pend.tries > 30) { codeLogins.delete(key); return send(res, 429, { error: 'Too many tries. Get a new code.', expired: true }); }
+    let about = '';
+    try { about = await robloxBio(pend.robloxId); }
+    catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
+    const norm = t => t.toLowerCase().replace(/\s+/g, ' ').trim();
+    // Roblox's chat filter can hide words from everyone but the owner (they see their own About as
+    // typed, others get ####). So the code also counts when at least 3 of its 5 words show, in order,
+    // with each hidden word replaced by #s.
+    const codeOk = () => {
+      if (norm(about).includes(norm(pend.code))) return true;
+      const want = norm(pend.code).split(' '), got = norm(about).split(' ');
+      for (let i = 0; i + want.length <= got.length; i++) {
+        let shown = 0, ok = true;
+        for (let k = 0; k < want.length && ok; k++) {
+          if (got[i + k] === want[k]) shown++;
+          else if (!/^#+$/.test(got[i + k])) ok = false;
+        }
+        if (ok && shown >= 3) return true;
+      }
+      return false;
     };
-    addBox(B, sid, true, 1);
-    const pastIds = Object.keys(seasons).filter(x => x !== sid).sort((a, b) => ((seasons[a] || {}).createdAt || 0) - ((seasons[b] || {}).createdAt || 0));
-    pastIds.forEach((x, i) => addBox(B, x, false, Math.pow(0.6, pastIds.length - 1 - i)));
-    if (!B.length) {
-      const PB = ['leagues', 'pbca'], cdb = get([...PB, 'data', 'playerdb']) || {};
-      const map = pid => { const p = cdb[pid]; return p && p.robloxId ? byRid[String(p.robloxId)] || null : null; };
-      const cs = Object.keys(get([...PB, 'seasons']) || {});
-      cs.forEach((x, i) => addBox(PB, x, false, Math.pow(0.6, cs.length - 1 - i), map));
+    if (!codeOk()) {
+      const why = !about.trim() ? 'empty' : /#{3,}/.test(about) ? 'hidden' : 'missing';
+      console.log(`[code-check] ${pend.robloxId}: About ${why} (${about.length} chars) on try ${pend.tries}`);
+      return send(res, 409, { error: why === 'empty'
+        ? 'Roblox shows your Bio as empty to everyone else. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again. If it still says this, your Bio is hidden by your Roblox privacy settings. On Roblox go to Settings → Privacy & Content Restrictions → Visibility & Private Servers → Visibility, scroll down to Bio, set it to Everyone, then press Verify again.'
+        : why === 'hidden'
+        ? 'Roblox is hiding the code with ##### for everyone but you. Press Back, get a new code, and paste that one instead.'
+        : 'The code isn\'t showing in your Roblox Bio yet. Make sure you pressed Save on Roblox, wait a minute (Roblox can take a minute to update it), then press Verify again.' });
     }
-    // League numbers by position (this season, players with 3+ games), for players with little history.
-    const valOf = (row, st) => st === 'DD' ? ([row.pts, row.reb, row.ast, row.stl, row.blk].filter(v => v >= 10).length >= 2 ? 1 : 0) : PROP_STATS[st].parts.reduce((s, k) => s + row[k], 0);
-    const pool = {};
-    for (const [pid, L] of Object.entries(lines)) {
-      if (L.cur.length < 3) continue;
-      for (const key of [posOf(pid) || 'ALL', 'ALL']) for (const st of Object.keys(PROP_STATS)) {
-        const P = (pool[key] = pool[key] || {})[st] || (pool[key][st] = { n: 0, s: 0, ss: 0 });
-        for (const row of L.cur) { const v = valOf(row, st); P.n++; P.s += v; P.ss += v * v; }
-      }
-    }
-    const prior = (pos, st) => {
-      const P = (pool[pos] || {})[st] && pool[pos][st].n >= 10 ? pool[pos][st] : (pool.ALL || {})[st];
-      if (!P || !P.n) return { mean: st === 'DD' ? 0.15 : st === 'PTS' ? 20 : 4, sd: 5 };
-      const mean = P.s / P.n;
-      return { mean, sd: Math.sqrt(Math.max(0.25, P.ss / P.n - mean * mean)) };
-    };
-    return { pdb, lines, posOf, prior, valOf };
-  }
-  function propsFor(PM, pid) {
-    const L = PM.lines[pid];
-    if (!L || L.cur.length < 3) return null;   // no props until 3 games this season
-    const n = L.cur.length, pos = PM.posOf(pid);
-    const out = {};
-    for (const [st, def] of Object.entries(PROP_STATS)) {
-      const cur = L.cur.map(r => PM.valOf(r, st)), past = L.past.map(r => PM.valOf(r, st));
-      const lg = PM.prior(pos || 'ALL', st);
-      // The prior: past seasons if there are 5+ games, otherwise the position average.
-      const pw = L.past.reduce((s, r) => s + r.w, 0);
-      const pm = L.past.length >= 5 ? L.past.reduce((s, r, i) => s + past[i] * r.w, 0) / pw : lg.mean;
-      const mean = (cur.reduce((s, v) => s + v, 0) + K * pm) / (n + K);
-      if (def.yesNo) {
-        const p = Math.min(0.95, Math.max(0.05, mean));
-        const yes = priceOf(p), no = priceOf(1 - p);
-        if (yes || no) out[st] = { yes, no, rate: r2(mean) };
-        continue;
-      }
-      const cm = cur.reduce((s, v) => s + v, 0) / n;
-      const cv = cur.reduce((s, v) => s + (v - cm) ** 2, 0) / Math.max(1, n - 1);
-      const sd = Math.max(1, Math.sqrt((n * cv + K * lg.sd * lg.sd) / (n + K))) * (1 + 0.5 / n);
-      const main = Math.max(0.5, nearHalf(mean));
-      const ladder = [-2, -1, 0, 1, 2].map(k => {
-        const line = main + k * def.step;
-        if (line <= 0) return null;
-        const p = def.poisson ? poissonAtLeast(Math.max(0.05, mean), Math.ceil(line)) : 1 - phi((line - mean) / sd);
-        const over = priceOf(p), under = priceOf(1 - p);
-        return over || under ? { line, main: k === 0, over, under } : null;
-      }).filter(Boolean);
-      if (ladder.length) out[st] = { avg: r2(mean), lines: ladder };
-    }
-    return { games: n, limited: n < 5, stats: out };
+    let prof;
+    try { prof = await fetchRobloxProfile(pend.robloxId); } catch { return send(res, 502, { error: 'Could not reach Roblox, please try again.' }); }
+    const r = await finishRobloxLogin(req, pend, pend.robloxId, { preferred_username: prof.username, name: prof.displayName, picture: prof.avatar }, { fresh: true });
+    if (r.error) return send(res, 400, { error: r.error });
+    codeLogins.delete(key);
+    return send(res, 200, { session: r.token, relinked: !!r.relinked, isNew: !!r.su });
   }
 
-  // ── Game state: open / closes at ──
-  function closingOf(B, sid, S, g) {
-    const raw = S.raw(g.week, g.gid);
-    const bookings = Object.values(get([...B, 'bot', 'games']) || {});
-    const b = bookings.find(x => x && x.status === 'accepted' && x.sid === sid && +x.week === +g.week && String(x.gid) === String(g.gid));
-    const time = b && +b.at ? +b.at : null;
-    const closesAt = time ? time - CLOSE_BEFORE : null;
-    const hasBox = !!get([...B, 'boxscores', sid, String(g.week), String(g.gid)]);
-    let open = true, why = null;
-    // (a statistician claiming the game doesn't close it: they just can't bet on it themselves)
-    if (S.isDone(g) || raw.status === 'final') { open = false; why = 'Final'; }
-    else if (hasBox) { open = false; why = 'Stats are in'; }
-    else if (closesAt && Date.now() >= closesAt) { open = false; why = 'Closed'; }
-    return { time, closesAt, open, why, claim: raw.claim || null };
+  // 1) Send the player to Roblox's login / authorize page.
+  if (url.pathname === '/auth/roblox/start' && req.method === 'GET') {
+    const returnTo = safeReturn(url.searchParams.get('return') || '');
+    if (!ROBLOX_CLIENT_ID || !ROBLOX_CLIENT_SECRET) {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      return res.end('Roblox sign-in is not configured yet (missing ROBLOX_CLIENT_ID / ROBLOX_CLIENT_SECRET).');
+    }
+    if (!returnTo) { res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('Unknown website. Add it to SITE_ORIGINS.'); }
+    // The player must have accepted the Terms of Use and Privacy Policy on the site first.
+    const agreed = (url.searchParams.get('agree') || '').split(',');
+    const legalVersion = (url.searchParams.get('v') || '').slice(0, 20);
+    if (!agreed.includes('terms') || !agreed.includes('privacy') || !legalVersion) {
+      return redirect(res, returnTo + '#pba_auth_error=' + encodeURIComponent('Please accept the Terms of Use and Privacy Policy first'));
+    }
+    const state = b64url(crypto.randomBytes(24));
+    const verifier = b64url(crypto.randomBytes(32));
+    const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
+    const relink = (url.searchParams.get('relink') || '').slice(0, 100);
+    const signup = (url.searchParams.get('signup') || '').slice(0, 100);
+    const device = alts.okDevice(url.searchParams.get('device')) ? url.searchParams.get('device') : null;
+    pendingLogins.set(state, { verifier, returnTo, legalVersion, relink, signup, device, exp: Date.now() + 10 * 60 * 1000 });
+    for (const [k, v] of pendingLogins) if (v.exp < Date.now()) pendingLogins.delete(k);
+    const q = new URLSearchParams({
+      client_id: ROBLOX_CLIENT_ID,
+      redirect_uri: callbackUrl(req),
+      scope: 'openid profile',
+      response_type: 'code',
+      state,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    });
+    return redirect(res, 'https://apis.roblox.com/oauth/v1/authorize?' + q.toString());
   }
 
-  // Division Points season: only Division 1 and 2 games (the divisions the series started with).
-  function divFilter(B, sid, S, round) {
-    if (!S.season.divSystem || !S.season.divSystem.on || round.playoff) return null;
-    const teams = get([...B, 'teams', sid]) || get([...B, 'data', 'teams']) || {};
-    const codes = Object.keys(teams).sort((a, b) => ((teams[a].order ?? 999) - (teams[b].order ?? 999)) || a.localeCompare(b));
-    const dp = divPoints.compute(S.season, codes, S.flat.filter(g => g.week <= S.reg));
-    if (!dp) return null;
-    const sr = dp.series.find(x => x.weeks.some(w => round.weeks.includes(w)));
-    const before = sr ? sr.before : dp.order;
-    const divOf = c => { const k = before.indexOf(c); return k < 0 ? null : divPoints.divNumber(dp.cfg, k + 1); };
-    const rank = c => { const k = dp.order.indexOf(c); return k < 0 ? null : k + 1; };
-    return { divOf, rank };
+  // 2) Roblox sends the player back here with a one-time code.
+  if (url.pathname === '/auth/roblox/callback' && req.method === 'GET') {
+    const state = url.searchParams.get('state') || '';
+    const pending = pendingLogins.get(state);
+    pendingLogins.delete(state);
+    if (!pending || pending.exp < Date.now()) {
+      const back = SITE_ORIGINS[0] ? SITE_ORIGINS[0] + '/' : null;
+      if (back) return redirect(res, back + '#pba_auth_error=' + encodeURIComponent('Login expired, please try again'));
+      res.writeHead(400, { 'Content-Type': 'text/plain' }); return res.end('Login expired, please try again.');
+    }
+    const fail = msg => redirect(res, pending.returnTo + '#pba_auth_error=' + encodeURIComponent(msg));
+    if (url.searchParams.get('error')) return fail('Roblox sign-in was cancelled');
+    const code = url.searchParams.get('code');
+    if (!code) return fail('Roblox did not return a login code');
+    try {
+      const tokRes = await fetch('https://apis.roblox.com/oauth/v1/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: ROBLOX_CLIENT_ID,
+          client_secret: ROBLOX_CLIENT_SECRET,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: callbackUrl(req),
+          code_verifier: pending.verifier,
+        }).toString(),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!tokRes.ok) { console.error('Roblox token error', tokRes.status, await tokRes.text()); return fail('Roblox sign-in failed'); }
+      const tok = await tokRes.json();
+      const infoRes = await fetch('https://apis.roblox.com/oauth/v1/userinfo', {
+        headers: { Authorization: 'Bearer ' + tok.access_token },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!infoRes.ok) { console.error('Roblox userinfo error', infoRes.status); return fail('Could not read your Roblox profile'); }
+      const info = await infoRes.json();
+      const robloxId = String(info.sub || '');
+      if (!/^\d+$/.test(robloxId)) return fail('Roblox returned an invalid account');
+
+      const r = await finishRobloxLogin(req, pending, robloxId, info);
+      if (r.error) return fail(r.error);
+      return redirect(res, pending.returnTo + '#pba_session=' + r.token + (r.relinked ? '&pba_relinked=1' : '') + (r.su ? '&pba_new=1' : ''));
+    } catch (e) {
+      console.error('Roblox sign-in error:', e.message);
+      return fail('Could not reach Roblox, please try again');
+    }
   }
 
-  // ── Pick tags for the Discord post: 🟢 Safe, 🟡 Value, 🔴 Risky, each with a short reason ──
-  function teamForm(S) {
-    const F = {};
-    for (const g of S.flat) {
-      if (!g.final || g.forfeit || g.scoreA == null) continue;
-      for (const [me, us, them] of [[g.teamA, g.scoreA, g.scoreB], [g.teamB, g.scoreB, g.scoreA]]) {
-        const f = F[me] || (F[me] = { w: 0, l: 0, pd: 0, n: 0, last: [] });
-        f.n++; f.pd += us - them; if (us > them) f.w++; else f.l++;
-        f.last.push(us > them ? 'W' : 'L');
-      }
-    }
-    return F;
+  // 7) Sync Roblox username / display name / avatar (24-hour cooldown, enforced here).
+  if (url.pathname === '/auth/roblox/sync' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Not signed in' });
+    const rid = String(sess.robloxId);
+    const acct = getAt(root, ['accounts', rid]);
+    if (!acct) return send(res, 401, { error: 'Account not found' });
+    const wait = (acct.lastSyncAt || 0) + SYNC_COOLDOWN_MS - Date.now();
+    if (wait > 0) return send(res, 429, { error: 'You can sync again in ' + fmtWait(wait) + '.', nextSyncAt: acct.lastSyncAt + SYNC_COOLDOWN_MS });
+    let prof;
+    try { prof = await fetchRobloxProfile(rid); } catch (e) { console.error('Roblox sync failed:', e.message); return send(res, 503, { error: 'Could not reach Roblox, please try again' }); }
+    return send(res, 200, publicUser(applyRobloxProfile(rid, prof)));
   }
-  const sign = x => (x > 0 ? '+' : '') + x;
-  function gameTip(g, F) {
-    const fav = g.expMargin >= 0 ? 'home' : 'away', dog = fav === 'home' ? 'away' : 'home';
-    const name = side => side === 'home' ? g.home : g.away;
-    const f = F[name(fav)] || { w: 0, l: 0, pd: 0, n: 0, last: [] }, fd = F[name(dog)] || { w: 0, l: 0, pd: 0, n: 0, last: [] };
-    const rec = x => `${x.w}-${x.l}`, avg = x => x.n ? Math.round(x.pd / x.n * 10) / 10 : 0;
-    const last5 = x => x.last.slice(-5).filter(r => r === 'W').length;
-    const main = g.spread.find(x => x.main);
-    const favMl = g.ml ? g.ml[fav] : null;
-    if (favMl && favMl <= 1.45) return { tag: 'Safe', team: name(fav), pick: { kind: 'ml', side: fav }, mult: favMl,
-      reason: `${rec(f)}, ${sign(avg(f))} a game` };
-    if (main && main[fav] && Math.abs(g.expMargin) >= 2) {
-      const ln = fav === 'home' ? main.line : -main.line;
-      return { tag: 'Value', team: name(fav), pick: { kind: 'spread', side: fav, line: main.line }, line: ln, mult: main[fav],
-        reason: `won ${last5(f)} of the last ${Math.min(5, f.last.length)}, ${sign(avg(f))} a game` };
-    }
-    if (g.ml && g.ml[dog] >= 1.9) return { tag: 'Risky', team: name(dog), pick: { kind: 'ml', side: dog }, mult: g.ml[dog],
-      reason: `${rec(fd)}, about a coin flip` };
-    return null;
-  }
-  // Top props for a group of games: the best Safe (a low line they almost always clear), Value (the main line
-  // they've beaten most often) and Risky (a high line they've hit at least once), 5 of each.
-  function pickProps(games, PM, per = 5) {
-    const cand = [];
-    for (const g of games) for (const p of g.props) {
-      const rows = (PM.lines[p.pid] || {}).cur || [];
-      for (const [st, x] of Object.entries(p.stats)) {
-        if (!x.lines) continue;
-        const vals = rows.map(r => PM.valOf(r, st));
-        for (const L of x.lines) {
-          if (!L.over) continue;
-          const hits = vals.filter(v => v > L.line).length;
-          cand.push({ week: g.week, gid: g.gid, pid: p.pid, name: p.name, code: p.code, stat: st, label: PROP_STATS[st].label, line: L.line, main: L.main,
-            side: 'over', mult: L.over, hits, games: vals.length, limited: p.limited });
+
+  // 6) Link a Discord account to the signed-in player (step 2 of creating a profile).
+  //    The site gets a Discord token from Discord's own sign-in and sends it here; we check it with Discord.
+  if (url.pathname === '/auth/discord/link' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Not signed in' });
+    let body; try { body = await readBody(req); } catch { return send(res, 400, { error: 'Bad request' }); }
+    const dtoken = body && String(body.discordToken || '');
+    if (!dtoken) return send(res, 400, { error: 'Missing Discord token' });
+    let d;
+    try {
+      const r = await fetch('https://discord.com/api/users/@me', { headers: { Authorization: 'Bearer ' + dtoken }, signal: AbortSignal.timeout(8000) });
+      if (!r.ok) return send(res, 400, { error: 'Discord sign-in expired, please try again' });
+      d = await r.json();
+    } catch { return send(res, 503, { error: 'Could not reach Discord, please try again' }); }
+    if (!d || !/^\d+$/.test(String(d.id || ''))) return send(res, 400, { error: 'Discord returned an invalid account' });
+    const rid = String(sess.robloxId);
+    if (!getAt(root, ['accounts', rid])) return send(res, 401, { error: 'Account not found' });
+    // One Discord account per player.
+    const accts = getAt(root, ['accounts']) || {};
+    const taken = Object.keys(accts).find(k => k !== rid && String((accts[k] || {}).discordId || '') === String(d.id));
+    if (taken) return send(res, 409, { error: 'That Discord account is already linked to another player. Unlink it there first.' });
+    const avatar = d.avatar
+      ? `https://cdn.discordapp.com/avatars/${d.id}/${d.avatar}.${String(d.avatar).startsWith('a_') ? 'gif' : 'png'}?size=256`
+      : `https://cdn.discordapp.com/embed/avatars/${Number(BigInt(d.id) >> 22n) % 6}.png`;
+    setDiscord(rid, { discordId: String(d.id), discordUsername: d.username || '', discordGlobalName: d.global_name || '', discordAvatar: avatar, discordLinkedAt: Date.now() });
+    // An old profile from a previous Roblox account with this Discord gets merged into this one.
+    try { mergeStaleProfiles(); } catch (e) { console.error('Profile merge failed:', e.message); }
+    // Clear this Discord from any other profile still holding it (e.g. one set aside by a Roblox unlink),
+    // so a Discord is only ever on one profile.
+    for (const B of LEAGUE_BASES) {
+      const pdb = getAt(root, [...B, 'data', 'playerdb']) || {};
+      Object.keys(pdb).forEach(k => {
+        const p = pdb[k] || {};
+        if (String(p.discordId || '') === String(d.id) && String(p.robloxId || '') !== rid) {
+          root = setAt(root, [...B, 'data', 'playerdb', k, 'discordId'], null);
+          root = setAt(root, [...B, 'data', 'playerdb', k, 'discordUsername'], null);
         }
+      });
+    }
+
+    return send(res, 200, publicUser(getAt(root, ['accounts', rid])));
+  }
+  if (url.pathname === '/auth/discord/unlink' && req.method === 'POST') {
+    const sess = sessionOf(req);
+    if (!sess) return send(res, 401, { error: 'Not signed in' });
+    setDiscord(sess.robloxId, null);
+    const rec = getAt(root, ['accounts', String(sess.robloxId)]);
+    return rec ? send(res, 200, publicUser(rec)) : send(res, 401, { error: 'Account not found' });
+  }
+
+  // 5) Unlink this Roblox account. The player profile (stats, team, awards) is kept and set aside;
+  //    the returned relink token moves it onto whichever Roblox account is linked next.
+  if (url.pathname === '/auth/unlink' && req.method === 'POST') {
+    const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+    const key = m ? crypto.createHash('sha256').update(m[1]).digest('hex') : '';
+    const sess = key && sessions[key];
+    if (!sess || sess.exp < Date.now()) return send(res, 401, { error: 'Not signed in' });
+    const rid = String(sess.robloxId);
+    const acct = getAt(root, ['accounts', rid]);
+    if (acct) ensurePlayerRecord(acct);
+    const playerKeys = {};
+    for (const B of LEAGUE_BASES) {
+      const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+      const pkey = Object.keys(db).find(k => String((db[k] || {}).robloxId || '') === rid);
+      if (!pkey) continue;
+      playerKeys[B.join('/')] = pkey;
+      root = setAt(root, [...B, 'data', 'playerdb', pkey, 'unlinked'], true);
+      root = setAt(root, [...B, 'data', 'playerdb', pkey, 'unlinkedAt'], Date.now());
+    }
+    root = setAt(root, ['accounts', rid], null);
+    for (const [k, v] of Object.entries(sessions)) if (v && !v.relink && String(v.robloxId) === rid) delete sessions[k];
+    let relinkToken = null;
+    if (Object.keys(playerKeys).length) {
+      relinkToken = b64url(crypto.randomBytes(24));
+      sessions['relink:' + crypto.createHash('sha256').update(relinkToken).digest('hex')] =
+        { relink: true, playerKeys, oldRobloxId: rid, exp: Date.now() + 30 * 86400000 };
+    }
+    saveSessions(); scheduleSave();
+    return send(res, 200, { ok: true, relinkToken });
+  }
+
+  // 3) Who is signed in?   4) Sign out.
+  if ((url.pathname === '/auth/me' && req.method === 'GET') || (url.pathname === '/auth/logout' && req.method === 'POST')) {
+    const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+    const key = m ? crypto.createHash('sha256').update(m[1]).digest('hex') : '';
+    const sess = key && sessions[key];
+    if (url.pathname === '/auth/logout') {
+      if (sess) { delete sessions[key]; saveSessions(); }
+      return send(res, 200, { ok: true });
+    }
+    if (!sess || sess.exp < Date.now()) return send(res, 401, { error: 'Not signed in' });
+    const rec = getAt(root, ['accounts', sess.robloxId]);
+    if (!rec) return send(res, 401, { error: 'Account not found' });
+    alts.record(altKey(rec), alts.clientIp(req), String(req.headers['x-pba-device'] || ''), 'visit');   // at most once an hour
+    return send(res, 200, publicUser(rec));
+  }
+
+  return send(res, 404, { error: 'Not found' });
+}
+
+// ─────────────────────────── http ───────────────────────────
+function cors(req, res) {
+  const origin = req.headers.origin;
+  const allow = ALLOWED_ORIGINS.includes('*') ? '*' : (ALLOWED_ORIGINS.includes(origin) ? origin : '');
+  if (allow) res.setHeader('Access-Control-Allow-Origin', allow);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,PUT,PATCH,POST,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Firebase-ETag,If-Match,X-Admin-Key,X-PBA-Device');
+  res.setHeader('Access-Control-Expose-Headers', 'ETag');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+// A list saved as an array, or as an object ({0: .., 1: ..}) after a Firebase-style save.
+const idList = v => Array.isArray(v) ? v : v && typeof v === 'object' ? Object.values(v) : v ? [v] : [];
+
+// Responses over 1 KB are gzipped when the caller accepts it (browsers and the bots do). JSON shrinks
+// to about a tenth, which is most of Railway's egress (outgoing data) bill.
+function send(res, status, body, extra = {}) {
+  const text = body === undefined ? '' : JSON.stringify(body);
+  const accepts = String((res.req && res.req.headers['accept-encoding']) || '');
+  if (text.length > 1024 && /\bgzip\b/.test(accepts)) {
+    const gz = zlib.gzipSync(text, { level: 6 });
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding', ...extra });
+    return res.end(gz);
+  }
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', Vary: 'Accept-Encoding', ...extra });
+  res.end(text);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > MAX_BODY) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      const txt = Buffer.concat(chunks).toString('utf8');
+      if (!txt.trim()) return resolve(null);
+      try { resolve(JSON.parse(txt)); } catch { reject(new Error('bad_json')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Sportsbook: reads and writes the same data tree as everything else.
+const sportsbook = require('./bet')({
+  get: segs => getAt(root, segs),
+  set: (segs, v) => { root = setAt(root, segs, v); scheduleSave(); },
+  sessionOf, send, readBody,
+});
+const server = http.createServer(async (req, res) => {
+  cors(req, res);
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/' || url.pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('PBA data server OK');
+  }
+  // PBA Sportsbook (bet.js): the board, placing slips, the leaderboard.
+  if (url.pathname.startsWith('/bet/')) {
+    try { if (await sportsbook.handle(req, res, url)) return; } catch (e) { console.error('[sportsbook]', e); return send(res, 500, { error: 'Something went wrong. Try again.' }); }
+    return send(res, 404, { error: 'Not found' });
+  }
+  // Full backup for moving hosts (admin key only): every saved file in the data folder (db.json,
+  // sessions.json, the alt-check files), base64 in one JSON. migrate/restore.js writes them back.
+  if (url.pathname === '/admin/backup' && req.method === 'GET') {
+    if (!ADMIN_KEY || req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 403, { error: 'Admin key required' });
+    try { saveNow && saveNow(); } catch {}
+    const files = {};
+    for (const name of fs.readdirSync(DATA_DIR)) {
+      const full = path.join(DATA_DIR, name);
+      if (/\.(tmp|bak)$/.test(name) || !fs.statSync(full).isFile()) continue;
+      files[name] = fs.readFileSync(full).toString('base64');
+    }
+    return send(res, 200, { at: Date.now(), files });
+  }
+  // Alt alerts for the Discord bots (admin key only): queue, ack (posted), decide (Confirm Alt / Not an Alt).
+  if (url.pathname.startsWith('/alts/')) {
+    if (!ADMIN_KEY || req.headers['x-admin-key'] !== ADMIN_KEY) return send(res, 403, { error: 'Admin key required' });
+    try {
+      if (url.pathname === '/alts/queue' && req.method === 'GET') return send(res, 200, alts.queue(String(url.searchParams.get('league') || 'pba')));
+      const body = req.method === 'POST' ? (await readBody(req)) || {} : {};
+      if (url.pathname === '/alts/ack' && req.method === 'POST')
+        return alts.ack(String(body.id), String(body.league || 'pba'), { channelId: body.channelId || null, messageId: body.messageId || null, rev: Number(body.rev) || 0, at: Date.now() })
+          ? send(res, 200, { ok: true }) : send(res, 404, { error: 'Alert not found' });
+      if (url.pathname === '/alts/decide' && req.method === 'POST') {
+        const a = alts.decide(String(body.id), body.decision === 'alt' ? 'alt' : 'not', body.by ? String(body.by) : null);
+        return a ? send(res, 200, a) : send(res, 404, { error: 'Alert not found' });
       }
-    }
-    // Up to `per` picks for each tag (Safe / Value / Risky), a player at most once per tag.
-    const out = [];
-    const take = (tag, list, reason) => {
-      const used = new Set();
-      for (const c of list) {
-        if (out.filter(x => x.tag === tag).length >= per) break;
-        if (used.has(c.pid)) continue;
-        used.add(c.pid);
-        out.push(Object.assign({ tag, reason: reason(c), rate: Math.round(rate(c) * 1000) / 1000 }, c));
+      if (url.pathname === '/alts/confirm' && req.method === 'POST') {
+        const a = alts.confirm(String(body.id), body.by ? String(body.by) : null);
+        return a ? send(res, 200, a) : send(res, 404, { error: 'Alert not found' });
       }
-    };
-    const rate = c => c.hits / Math.max(1, c.games);
-    take('Safe', cand.filter(c => !c.limited && c.mult >= 1.2 && c.mult <= 1.55 && rate(c) >= 0.8).sort((a, b) => rate(b) - rate(a) || b.mult - a.mult),
-      c => `over in ${c.hits} of ${c.games} games`);
-    take('Value', cand.filter(c => !c.limited && c.main && rate(c) >= 0.6).sort((a, b) => rate(b) * b.mult - rate(a) * a.mult),
-      c => `over in ${c.hits} of ${c.games} games`);
-    take('Risky', cand.filter(c => c.mult >= 2.3 && c.hits >= 1).sort((a, b) => b.mult - a.mult),
-      c => c.limited ? `only ${c.games} games so far` : `hit it ${c.hits} time${c.hits === 1 ? '' : 's'} this season`);
-    return out;
-  }
-
-  // ── The board ──
-  const cache = {};
-  function board(lg, sid, fresh) {
-    const ck = lg + '|' + sid;
-    if (!fresh && cache[ck] && Date.now() - cache[ck].at < 20000) return cache[ck].v;
-    const B = baseOf(lg);
-    const S = seasonInfo(B, sid);
-    if (!S) return { on: false };
-    S.B = B; S.sid = sid;
-    const on = !!S.season.betting;
-    const round = currentRound(S);
-    if (!round) { const v = { on, round: null, games: [] }; cache[ck] = { at: Date.now(), v }; return v; }
-    const M = teamModel(S), PM = playerModel(B, sid);
-    const DV = divFilter(B, sid, S, round);
-    const siteTeams = get([...B, 'teams', sid]) || get([...B, 'data', 'teams']) || {};
-    const roster = code => Object.entries(PM.pdb).filter(([, p]) => p && p.code === code).map(([pid]) => pid);
-    const games = [];
-    for (const g of S.flat.filter(x => round.weeks.includes(x.week))) {
-      const div = DV ? DV.divOf(g.teamA) : null;
-      if (DV && !(div === 1 || div === 2)) continue;
-      const st = closingOf(B, sid, S, g);
-      const home = g.teamB, away = g.teamA;
-      const lines = gameLines(M, home, away);
-      const props = [];
-      for (const code of [away, home]) for (const pid of roster(code)) {
-        const pr = propsFor(PM, pid);
-        if (pr && Object.keys(pr.stats).length) props.push(Object.assign({ pid, name: (PM.pdb[pid] || {}).name || pid, code, pos: PM.posOf(pid) }, pr));
+      // /delete_account in Discord: { discordId, robloxId, action: 'signout' | 'delete' }
+      if (url.pathname === '/alts/privacy' && req.method === 'POST') {
+        const out = privacyRequest({ discordId: body.discordId, robloxId: body.robloxId }, body.action === 'delete' ? 'delete' : 'signout');
+        if (out) console.log(`[privacy] ${out.action} for roblox ${out.robloxId || '?'} (sessions ended: ${out.sessionsEnded})`);
+        return out ? send(res, 200, out) : send(res, 404, { error: 'No website account found for that person' });
       }
-      // Game number in a playoff series (its games in id order).
-      const same = S.flat.filter(x => x.week === g.week && [x.teamA, x.teamB].sort().join() === [g.teamA, g.teamB].sort().join())
-        .sort((a, b) => String(a.gid).localeCompare(String(b.gid), undefined, { numeric: true }));
-      games.push({ week: g.week, gid: g.gid, home, away, homeName: (siteTeams[home] || {}).name || home, awayName: (siteTeams[away] || {}).name || away,
-        div, rankHome: DV ? DV.rank(home) : null, rankAway: DV ? DV.rank(away) : null, gameNo: round.playoff ? same.indexOf(g) + 1 : null,
-        time: st.time, closesAt: st.closesAt, open: st.open, why: st.why, final: S.isDone(g),
-        ml: lines.ml, spread: lines.spread, total: lines.total, expMargin: lines.expMargin, expTotal: lines.expTotal, pHome: lines.pHome, props });
-    }
-    const form = teamForm(S);
-    for (const g of games) { g.tip = g.open ? gameTip(g, form) : null; g.topProps = g.open ? pickProps([g], PM) : []; }   // (the bot merges these per post)
-    const topProps = {};
-    for (const wk of round.weeks) for (const d of DV ? [1, 2] : [null]) {
-      const tp = pickProps(games.filter(g => g.open && g.week === wk && g.div === d), PM);
-      if (tp.length) topProps[wk + (d ? '-' + d : '')] = tp;
-    }
-    const v = { on, sid, league: lg, round: { key: round.key, name: round.name, weeks: round.weeks, names: round.names || null, playoff: round.playoff }, seasonName: S.season.label || S.season.name || sid, games, topProps };
-    cache[ck] = { at: Date.now(), v };
-    return v;
-  }
-
-  // ── Wallets ──
-  function wallet(B, sid, rid, roundKey) {
-    const path = [...B, 'betting', sid, 'wallets', rid];
-    let w = get(path);
-    if (!w) { w = { coins: START, lastRound: roundKey || null, at: Date.now() }; set(path, w); return w; }
-    if (roundKey && w.lastRound !== roundKey) {   // a new series / round: +100
-      w = Object.assign({}, w, { coins: (+w.coins || 0) + (w.lastRound ? BONUS : 0), lastRound: roundKey });
-      set(path, w);
-    }
-    return w;
-  }
-  const slipsOf = (B, sid) => Object.values(get([...B, 'betting', sid, 'slips']) || {}).filter(Boolean).map(s => Object.assign({}, s, { legs: list(s.legs) }));
-
-  // ── Settling: legs on finished games → won / lost / void; slips paid ──
-  function legResult(B, sid, S, leg) {
-    const g = S.flat.find(x => x.week === +leg.week && String(x.gid) === String(leg.gid));
-    if (!g) return 'void';   // the game was removed
-    if (!S.isDone(g)) return 'open';
-    if (g.tie || g.dff || g.np || g.forfeit) return 'void';
-    if (!g.final || g.scoreA == null) return 'void';
-    const marginHome = g.scoreB - g.scoreA, total = g.scoreA + g.scoreB;
-    if (leg.kind === 'ml') return (leg.side === 'home' ? g.teamB : g.teamA) === g.winner ? 'won' : 'lost';
-    if (leg.kind === 'spread') { const homeCovers = marginHome + leg.line > 0; return (leg.side === 'home') === homeCovers ? 'won' : 'lost'; }
-    if (leg.kind === 'total') return (leg.side === 'over') === (total > leg.line) ? 'won' : 'lost';
-    if (leg.kind === 'prop') {
-      const sides = get([...B, 'boxscores', sid, String(g.week), String(g.gid)]) || {};
-      const r = (sides.teamA || {})[leg.pid] || (sides.teamB || {})[leg.pid];
-      if (!r) return 'void';   // didn't play
-      const row = { pts: +r.pts || 0, reb: +r.reb || 0, ast: +r.ast || 0, stl: +r.stl || 0, blk: +r.blk || 0 };
-      if (leg.stat === 'DD') { const dd = [row.pts, row.reb, row.ast, row.stl, row.blk].filter(v => v >= 10).length >= 2; return (leg.side === 'yes') === dd ? 'won' : 'lost'; }
-      const v = PROP_STATS[leg.stat].parts.reduce((s, k) => s + row[k], 0);
-      return (leg.side === 'over') === (v > leg.line) ? 'won' : 'lost';
-    }
-    return 'void';
-  }
-  // Every slip is worked out again from the games as they are now, so a fix on the website carries over:
-  // a game that's reset (wrong stats) puts its picks back to open and takes back what was paid, and the
-  // corrected score pays out again. The difference is added to (or taken from) the wallet.
-  function settle(lg) {
-    const B = baseOf(lg);
-    const all = get([...B, 'betting']) || {};
-    let changed = 0;
-    for (const sid of Object.keys(all)) {
-      const S = seasonInfo(B, sid);
-      if (!S) continue;
-      for (const slip of slipsOf(B, sid)) {
-        const legs = list(slip.legs).map(l => Object.assign({}, l, { status: legResult(B, sid, S, l) }));
-        let status = 'open', payout = 0;
-        if (legs.some(l => l.status === 'lost')) status = 'lost';
-        else if (legs.every(l => l.status !== 'open')) {
-          const won = legs.filter(l => l.status === 'won');
-          if (!won.length) { status = 'refunded'; payout = slip.stake; }
-          // A void pick (forfeit, tie, not played, player didn't play) comes off the slip and the payout is
-          // worked out from the picks left, like FanDuel / DraftKings. All picks void = the bet comes back.
-          else { status = 'won'; payout = Math.min(MAX_PAYOUT, Math.floor(slip.stake * won.reduce((m, l) => m * l.mult, 1))); }
-        }
-        const oldPay = slip.status === 'won' || slip.status === 'refunded' ? (+slip.payout || 0) : 0;
-        if (status === slip.status && payout === oldPay && JSON.stringify(legs) === JSON.stringify(list(slip.legs))) continue;
-        set([...B, 'betting', sid, 'slips', slip.id], Object.assign({}, slip, { legs, status, payout, settledAt: status !== 'open' ? Date.now() : null }));
-        if (payout !== oldPay) {
-          const wp = [...B, 'betting', sid, 'wallets', slip.rid];
-          const w = get(wp) || { coins: 0 };
-          set(wp, Object.assign({}, w, { coins: (+w.coins || 0) + payout - oldPay }));
-        }
-        changed++;
+      // /vpn_allow in Discord: { discordId, allow: true|false, by }
+      if (url.pathname === '/alts/vpnallow' && req.method === 'POST') {
+        const a = alts.allowVpn(body.discordId, body.allow !== false, body.by ? String(body.by) : null);
+        return a ? send(res, 200, a) : send(res, 400, { error: 'Bad Discord ID' });
       }
-    }
-    return changed;
+      if (url.pathname === '/alts/reverse' && req.method === 'POST') {
+        const a = alts.reverse(String(body.id), body.by ? String(body.by) : null);
+        return a ? send(res, 200, a) : send(res, 404, { error: 'Alert not found' });
+      }
+      if (url.pathname === '/alts/check' && req.method === 'GET')
+        return send(res, 200, alts.check(String(url.searchParams.get('keys') || '').split(',').map(k => k.trim()).filter(Boolean), url.searchParams.get('all') === '1'));
+      if (url.pathname === '/alts/get' && req.method === 'GET') { const a = alts.get(String(url.searchParams.get('id'))); return a ? send(res, 200, a) : send(res, 404, { error: 'Alert not found' }); }
+    } catch (e) { console.error(e); return send(res, 500, { error: 'Server error' }); }
+    return send(res, 404, { error: 'Not found' });
   }
+  if (url.pathname.startsWith('/auth/')) {
+    try { return await handleAuth(req, res, url); }
+    catch (e) { console.error(e); return send(res, 500, { error: 'Server error' }); }
+  }
+  if (!url.pathname.endsWith('.json')) return send(res, 404, { error: 'Paths must end in .json' });
 
-  // The round the slip limits count for (in the playoffs, the earliest round still being played).
-  const limitName = bd => (bd.round.names && bd.round.names[bd.round.weeks[0]]) || bd.round.name;
+  let segs;
+  try {
+    segs = url.pathname.slice(0, -5).split('/').filter(Boolean).map(decodeURIComponent);
+  } catch { return send(res, 400, { error: 'Bad path' }); }
 
-  // ── Placing a slip ──
-  const legKey = l => [l.week, l.gid, l.kind, l.side, l.line ?? '', l.pid || '', l.stat || ''].join('|');
-  const overlaps = (a, b) => PROP_STATS[a].parts.some(p => PROP_STATS[b].parts.includes(p));
-  function place(lg, sid, rid, body) {
-    const B = baseOf(lg);
-    const acct = get(['accounts', rid]);
-    if (!acct) return [401, 'Sign in first.'];
-    const bd = board(lg, sid, true);
-    if (!bd.on) return [403, 'The Sportsbook is closed right now.'];
-    if (!bd.round) return [403, 'There are no games to bet on right now.'];
-    const legsIn = list(body.legs).slice(0, MAX_LEGS + 1);
-    if (!legsIn.length) return [400, 'Add a pick to your slip.'];
-    if (legsIn.length > MAX_LEGS) return [400, `A slip can have up to ${MAX_LEGS} picks.`];
-    // Your team (your player profile in this league) and your Discord (for games you claimed).
-    const pdb = get([...B, 'data', 'playerdb']) || {};
-    const me = Object.entries(pdb).find(([, p]) => p && String(p.robloxId) === String(rid));
-    const myTeam = me ? me[1].code || null : null;
-    const legs = [];
-    let mult = 1, limited = false;
-    for (const x of legsIn) {
-      const g = bd.games.find(y => +y.week === +x.week && String(y.gid) === String(x.gid));
-      if (!g) return [400, 'One of your picks isn\'t on the board anymore.'];
-      if (!g.open) return [400, `Betting on ${g.awayName} @ ${g.homeName} is closed.`];
-      const raw = get([...B, 'schedule', sid, String(g.week), String(g.gid)]) || {};
-      if (raw.claim && acct.discordId && String(raw.claim.id) === String(acct.discordId)) return [400, 'You can\'t bet on a game you\'re doing stats for.'];
-      const mine = myTeam && (g.home === myTeam || g.away === myTeam);
-      const leg = { week: g.week, gid: g.gid, kind: String(x.kind), side: String(x.side) };
-      let m = null, label = '';
-      if (leg.kind === 'ml') {
-        if (!g.ml) return [400, 'Who wins isn\'t offered for that game.'];
-        m = g.ml[leg.side];
-        label = `${leg.side === 'home' ? g.homeName : g.awayName} to win`;
-      } else if (leg.kind === 'spread') {
-        const L = g.spread.find(s => s.line === +x.line);
-        leg.line = +x.line;
-        m = L && L[leg.side];
-        const v = leg.side === 'home' ? leg.line : -leg.line;
-        label = `${leg.side === 'home' ? g.homeName : g.awayName} ${v > 0 ? '+' : ''}${v}`;
-      } else if (leg.kind === 'total') {
-        const L = g.total.find(s => s.line === +x.line);
-        leg.line = +x.line;
-        m = L && L[leg.side];
-        label = `${leg.side === 'over' ? 'Over' : 'Under'} ${leg.line} total`;
-      } else if (leg.kind === 'prop') {
-        const P = g.props.find(p => p.pid === String(x.pid));
-        const stat = String(x.stat);
-        if (!P || !P.stats[stat]) return [400, 'That prop isn\'t offered.'];
-        leg.pid = P.pid; leg.stat = stat; leg.name = P.name;
-        if (stat === 'DD') { m = P.stats.DD[leg.side]; label = `${P.name} double-double ${leg.side === 'yes' ? 'Yes' : 'No'}`; }
-        else {
-          const L = P.stats[stat].lines.find(s => s.line === +x.line);
-          leg.line = +x.line;
-          m = L && L[leg.side];
-          label = `${P.name} ${leg.side === 'over' ? 'Over' : 'Under'} ${leg.line} ${PROP_STATS[stat].label}`;
-        }
-        if (P.limited) limited = true;
-      } else return [400, 'Unknown pick.'];
-      if (!m || !['home', 'away', 'over', 'under', 'yes', 'no'].includes(leg.side)) return [400, 'That line isn\'t offered anymore. Refresh and try again.'];
-      if (mine && !(leg.kind === 'ml' && (leg.side === 'home' ? g.home : g.away) === myTeam)) return [400, 'On your own team\'s games you can only bet on your team to win.'];
-      leg.mult = m; leg.label = label; leg.game = `${g.awayName} @ ${g.homeName}`; leg.status = 'open';
-      legs.push(leg); mult *= m;
-    }
-    // Picks that can't go together.
-    for (let i = 0; i < legs.length; i++) for (let j = i + 1; j < legs.length; j++) {
-      const a = legs[i], b = legs[j], same = a.week === b.week && String(a.gid) === String(b.gid);
-      if (legKey(a) === legKey(b)) return [400, 'You have the same pick twice.'];
-      if (same && a.kind === 'spread' && b.kind === 'spread') return [400, 'Only one spread line per game on a slip.'];
-      if (same && ['ml', 'spread'].includes(a.kind) && ['ml', 'spread'].includes(b.kind)) return [400, 'Who wins and the spread for the same game can\'t go on one slip.'];
-      if (same && a.kind === 'total' && b.kind === 'total') return [400, 'Only one total line per game on a slip.'];
-      if (a.kind === 'prop' && b.kind === 'prop' && a.pid === b.pid && overlaps(a.stat, b.stat)) return [400, `${a.name}'s ${PROP_STATS[a.stat].label} and ${PROP_STATS[b.stat].label} overlap, so they can't be on the same slip.`];
-    }
-    mult = r2(mult);
-    const w = wallet(B, sid, rid, bd.round.key);
-    const coins = +w.coins || 0;
-    const mineSlips = slipsOf(B, sid).filter(s => s.rid === rid && s.roundKey === bd.round.key);
-    if (mineSlips.length >= MAX_SLIPS) return [403, `You've used all ${MAX_SLIPS} slips for ${limitName(bd)}.`];
-    const sig = legs.map(legKey).sort().join(';');
-    if (mineSlips.some(s => list(s.legs).map(legKey).sort().join(';') === sig)) return [400, 'You already placed this exact slip.'];
-    const stake = Math.floor(+body.stake || 0);
-    const staked = mineSlips.reduce((s, x) => s + (+x.stake || 0), 0);
-    const maxBet = Math.max(0, Math.min(Math.floor((coins + staked) * SLIP_PCT), Math.floor(MAX_PAYOUT / mult), Math.floor(ROUND_PCT * (coins + staked)) - staked, limited ? NEW_PLAYER_MAX : Infinity));
-    if (stake < MIN_STAKE) return [400, `The smallest bet is ${MIN_STAKE} coins.`];
-    if (stake > maxBet) return [400, `The most you can bet on this slip is ${maxBet} coins.`];
-    const id = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-    const slip = { id, rid, name: acct.displayName || acct.username || 'Player', roundKey: bd.round.key, roundName: limitName(bd), legs, mult, stake, toWin: Math.floor(stake * mult), status: 'open', at: Date.now() };
-    set([...B, 'betting', sid, 'slips', id], slip);
-    set([...B, 'betting', sid, 'wallets', rid], Object.assign({}, w, { coins: coins - stake }));
-    return [200, { ok: true, slip, coins: coins - stake }];
-  }
+  const silent = url.searchParams.get('print') === 'silent';
+  const wantEtag = String(req.headers['x-firebase-etag'] || '').toLowerCase() === 'true';
 
-  // What a signed-in player sees: coins, their slips, how much they can still bet.
-  function me(lg, sid, rid, bd) {
-    const B = baseOf(lg);
-    if (!get(['accounts', rid])) return null;
-    const w = wallet(B, sid, rid, bd.round && bd.round.key);
-    const mine = slipsOf(B, sid).filter(s => s.rid === rid).sort((a, b) => b.at - a.at);
-    const inRound = bd.round ? mine.filter(s => s.roundKey === bd.round.key) : [];
-    const staked = inRound.reduce((s, x) => s + (+x.stake || 0), 0);
-    const pdb = get([...B, 'data', 'playerdb']) || {};
-    const p = Object.values(pdb).find(x => x && String(x.robloxId) === String(rid));
-    const acct = get(['accounts', rid]) || {};
-    return { coins: +w.coins || 0, slips: mine, slipsLeft: Math.max(0, MAX_SLIPS - inRound.length),
-      roundLeft: Math.max(0, Math.floor(ROUND_PCT * ((+w.coins || 0) + staked)) - staked), slipCap: Math.floor(((+w.coins || 0) + staked) * SLIP_PCT), team: p ? p.code || null : null, discordId: acct.discordId || null };
-  }
-  function leaderboard(lg, sid) {
-    const B = baseOf(lg);
-    const wallets = get([...B, 'betting', sid, 'wallets']) || {};
-    const slips = slipsOf(B, sid);
-    return Object.entries(wallets).map(([rid, w]) => {
-      const a = get(['accounts', rid]) || {}, mine = slips.filter(s => s.rid === rid);
-      const open = mine.filter(s => s.status === 'open').reduce((s, x) => s + (+x.stake || 0), 0);
-      return { rid, name: a.displayName || a.username || 'Player', avatar: a.avatar || '', coins: +w.coins || 0, inPlay: open,
-        won: mine.filter(s => s.status === 'won').length, lost: mine.filter(s => s.status === 'lost').length };
-    }).sort((a, b) => (b.coins + b.inPlay) - (a.coins + a.inPlay) || a.name.localeCompare(b.name));
-  }
+  try {
+    if (req.method === 'GET') {
+      const current = shape(getAt(root, segs));
+      let v = current;
+      if (url.searchParams.get('shallow') === 'true' && v && typeof v === 'object') {
+        v = Object.fromEntries(Object.keys(v).map(k => [k, true]));
+      }
+      return send(res, 200, v, wantEtag ? { ETag: etagOf(current) } : {});
+    }
 
-  // ── HTTP ──
-  async function handle(req, res, url) {
-    if (!url.pathname.startsWith('/bet/')) return false;
-    // PBA only: PBCA has no Sportsbook.
-    if (url.searchParams.get('league') === 'pbca') { send(res, 200, { on: false, round: null, games: [], list: [] }); return true; }
-    const lg = url.searchParams.get('league') === 'pbca' ? 'pbca' : 'pba';
-    const sid = String(url.searchParams.get('sid') || '');
-    if (url.pathname === '/bet/board' && req.method === 'GET') {
-      if (!/^[\w-]{1,64}$/.test(sid)) { send(res, 400, { error: 'Bad season' }); return true; }
-      settle(lg);
-      const bd = board(lg, sid);
-      const sess = sessionOf(req);
-      send(res, 200, Object.assign({}, bd, { me: sess && bd.on ? me(lg, sid, String(sess.robloxId), bd) : null,
-        rules: { START, BONUS, MAX_LEGS, MAX_SLIPS, SLIP_PCT, ROUND_PCT, MAX_PAYOUT, MIN_X, MAX_X, MIN_STAKE, NEW_PLAYER_MAX } }));
-      return true;
-    }
-    if (url.pathname === '/bet/leaderboard' && req.method === 'GET') {
-      if (!/^[\w-]{1,64}$/.test(sid)) { send(res, 400, { error: 'Bad season' }); return true; }
-      settle(lg);
-      send(res, 200, { list: leaderboard(lg, sid) });
-      return true;
-    }
-    if (url.pathname === '/bet/slip' && req.method === 'POST') {
-      const sess = sessionOf(req);
-      if (!sess) { send(res, 401, { error: 'Sign in first.' }); return true; }
-      let body; try { body = (await readBody(req)) || {}; } catch { send(res, 400, { error: 'Bad request' }); return true; }
-      if (body.league === 'pbca') { send(res, 403, { error: 'The Sportsbook is PBA only.' }); return true; }
-      const L = body.league === 'pbca' ? 'pbca' : 'pba', S = String(body.sid || '');
-      if (!/^[\w-]{1,64}$/.test(S)) { send(res, 400, { error: 'Bad season' }); return true; }
-      settle(L);
-      const [code, out] = place(L, S, String(sess.robloxId), body);
-      delete cache[L + '|' + S];
-      send(res, code, typeof out === 'string' ? { error: out } : out);
-      return true;
-    }
-    return false;
-  }
+    if (!['PUT', 'PATCH', 'POST', 'DELETE'].includes(req.method)) return send(res, 405, { error: 'Method not allowed' });
 
-  function start() {
-    setInterval(() => { for (const lg of ['pba']) { try { settle(lg); } catch (e) { console.error('[sportsbook] settle failed:', e.message); } } }, 60 * 1000);
+    const body = req.method === 'DELETE' ? null : await readBody(req);
+    let affected = [segs];
+    let newKey = null;
+    if (req.method === 'PATCH') {
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'PATCH body must be an object' });
+      affected = Object.keys(body).map(k => segs.concat(k.split('/').filter(Boolean)));
+    } else if (req.method === 'POST') {
+      newKey = pushId();
+      affected = [segs.concat(newKey)];
+    }
+
+    const denied = await authorizeWrite(req, url, affected);
+    if (denied) return send(res, denied[0], { error: denied[1] });
+
+    // conditional write (used for atomic "claim" operations)
+    const ifMatch = req.headers['if-match'];
+    if (ifMatch !== undefined && (req.method === 'PUT' || req.method === 'DELETE')) {
+      const current = shape(getAt(root, segs));
+      const tag = etagOf(current);
+      if (ifMatch !== tag) return send(res, 412, current, { ETag: tag });
+    }
+
+    let next = root;
+    if (req.method === 'PUT') next = setAt(next, segs, body);
+    else if (req.method === 'DELETE') next = setAt(next, segs, null);
+    else if (req.method === 'POST') next = setAt(next, segs.concat(newKey), body);
+    else for (const [k, v] of Object.entries(body)) next = setAt(next, segs.concat(k.split('/').filter(Boolean)), v);
+    // Admins who aren't the super admin can't touch seasons that aren't active.
+    for (const base of (req.writer && req.writer.limitedBases) || []) {
+      const err = seasonLockError(root, next, base) || gameLockError(root, next, base);
+      if (err) return send(res, 403, { error: err });
+    }
+    // Super admin appointments are the owner's alone.
+    if (req.writer) for (const base of LEAGUE_BASES) {
+      const err = superAdminError(root, next, base, req.writer.id);
+      if (err) return send(res, 403, { error: err });
+    }
+    root = next;
+    scheduleSave();
+
+    if (silent) { res.writeHead(204); return res.end(); }
+    if (req.method === 'POST') return send(res, 200, { name: newKey });
+    if (req.method === 'DELETE') return send(res, 200, null);
+    const extra = wantEtag || ifMatch !== undefined ? { ETag: etagOf(shape(getAt(root, segs))) } : {};
+    return send(res, 200, req.method === 'PATCH' ? body : shape(getAt(root, segs)), extra);
+  } catch (e) {
+    if (e.message === 'too_large') return send(res, 413, { error: 'Body too large' });
+    if (e.message === 'bad_json') return send(res, 400, { error: 'Invalid JSON' });
+    console.error(e);
+    return send(res, 500, { error: 'Server error' });
   }
-  return { handle, start, board, settle, place, leaderboard, PROP_STATS };
-};
+});
+
+// ─────────────────────── one-time import from Firebase ───────────────────────
+// Every account gets a player record (so they appear on the Players page and admins can
+// put them on a team). Linked by Roblox ID; starts as a Free Agent with no stats.
+function ensurePlayerRecord(rec) {
+  for (const B of LEAGUE_BASES) ensurePlayerRecordIn(B, rec);
+  scheduleSave();
+}
+function ensurePlayerRecordIn(B, rec) {
+  const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+  const key = Object.keys(db).find(k => String((db[k] || {}).robloxId || '') === String(rec.robloxId));
+  const name = rec.displayName || rec.username;
+  if (!key) {
+    // The usual key is rbx_<robloxId>, unless a relinked profile still uses that key.
+    let newKey = 'rbx_' + rec.robloxId, n = 2;
+    while (db[newKey]) newKey = 'rbx_' + rec.robloxId + '_' + n++;
+    const p = { name, robloxId: rec.robloxId, username: rec.username, code: '', pos: '', num: '', fromAccount: true, createdAt: Date.now() };
+    if (rec.discordId) { p.discordId = rec.discordId; p.discordUsername = rec.discordUsername || ''; }
+    root = setAt(root, [...B, 'data', 'playerdb', newKey], p);
+  } else if (db[key].fromAccount) {
+    // Keep auto-created records in sync with the player's Roblox name.
+    root = setAt(root, [...B, 'data', 'playerdb', key, 'name'], name);
+    root = setAt(root, [...B, 'data', 'playerdb', key, 'username'], rec.username);
+  }
+}
+
+// Privacy requests (/delete_account in Discord, admin key only).
+//  • 'signout': ends every sign-in session for that player (they have to sign in again).
+//  • 'delete':  deletes the account: every session, the account record, their alt-check records and
+//    VPN allowance. Their league history (box scores, awards) is kept, as the privacy policy says,
+//    but with their name, Roblox and Discord details removed: it shows as "Deleted Player".
+// who = { discordId, robloxId } (either). Returns a summary, or null if no such player.
+function privacyRequest(who, action) {
+  const did = who.discordId ? String(who.discordId) : '', accts = getAt(root, ['accounts']) || {};
+  let rid = who.robloxId ? String(who.robloxId) : '';
+  if (!rid && did) rid = Object.keys(accts).find(k => String((accts[k] || {}).discordId || '') === did) || '';
+  const acct = rid ? accts[rid] : null;
+  const discordId = did || (acct && acct.discordId ? String(acct.discordId) : '');
+  // Their player profiles (both leagues).
+  const profiles = [];
+  for (const B of LEAGUE_BASES) {
+    const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+    for (const k of Object.keys(db)) {
+      const p = db[k] || {};
+      if ((rid && String(p.robloxId || '') === rid) || (discordId && String(p.discordId || '') === discordId)) profiles.push([B, k]);
+    }
+  }
+  if (!acct && !profiles.length && !rid) return null;
+  let ended = 0;
+  for (const [k, v] of Object.entries(sessions)) if (v && !v.relink && rid && String(v.robloxId) === rid) { delete sessions[k]; ended++; }
+  if (action !== 'delete') { saveSessions(); return { action, sessionsEnded: ended, robloxId: rid || null, found: !!acct }; }
+  // Delete: sessions (incl. relink tokens for this account), account, alt records.
+  for (const [k, v] of Object.entries(sessions)) if (v && v.relink && rid && String(v.oldRobloxId) === rid) delete sessions[k];
+  if (rid) root = setAt(root, ['accounts', rid], null);
+  alts.forget([rid && 'r:' + rid, discordId && 'd:' + discordId].filter(Boolean), discordId);
+  // Keep the league record, but anonymous.
+  const NAME = 'Deleted Player';
+  for (const [B, k] of profiles) {
+    const old = getAt(root, [...B, 'data', 'playerdb', k]) || {};
+    // Off any current roster; past games still show the team they played for.
+    const keep = { name: NAME, code: '', pos: '', num: old.num || '', deleted: true, deletedAt: Date.now() };
+    root = setAt(root, [...B, 'data', 'playerdb', k], keep);
+    const box = getAt(root, [...B, 'boxscores']) || {};
+    for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {}))
+      for (const side of ['teamA', 'teamB']) if (box[sid][wk][gid] && box[sid][wk][gid][side] && box[sid][wk][gid][side][k])
+        root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, k, 'name'], NAME);
+    const aw = getAt(root, [...B, 'awards']) || {};
+    for (const sid of Object.keys(aw)) {
+      const list = aw[sid] && aw[sid].list; if (!list) continue;
+      for (const i of Object.keys(list)) if (list[i] && list[i].playerId === k && list[i].name) root = setAt(root, [...B, 'awards', sid, 'list', i, 'name'], NAME);
+    }
+  }
+  saveSessions(); scheduleSave();
+  return { action, sessionsEnded: ended, robloxId: rid || null, found: !!acct, profiles: profiles.length };
+}
+
+// Does a player record have league history (box score lines or awards)? Used before merging.
+function playerHasHistory(pid, B = []) {
+  const box = getAt(root, [...B, 'boxscores']) || {};
+  for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {})) {
+    const g = box[sid][wk][gid] || {};
+    if ((g.teamA && g.teamA[pid]) || (g.teamB && g.teamB[pid])) return true;
+  }
+  const aw = getAt(root, [...B, 'awards']) || {};
+  for (const sid of Object.keys(aw)) {
+    const list = aw[sid] && aw[sid].list;
+    if ((Array.isArray(list) ? list : Object.values(list || {})).some(a => a && a.playerId === pid)) return true;
+  }
+  return false;
+}
+// Merge one player record's league history into another (same league base B): every box score line
+// and award saved under `from` moves to `to`. Returns false (and changes nothing) if both records
+// have a line in the same game, since that can't be one person.
+function sharesAGame(from, to, B = []) {
+  const box = getAt(root, [...B, 'boxscores']) || {};
+  for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {})) {
+    const g = box[sid][wk][gid] || {};
+    const has = id => (g.teamA && g.teamA[id]) || (g.teamB && g.teamB[id]);
+    if (has(from) && has(to)) return true;
+  }
+  return false;
+}
+function moveHistory(from, to, B = []) {
+  const box = getAt(root, [...B, 'boxscores']) || {};
+  let lines = 0;
+  for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {}))
+    for (const side of ['teamA', 'teamB']) {
+      const row = box[sid][wk][gid] && box[sid][wk][gid][side] && box[sid][wk][gid][side][from];
+      if (!row) continue;
+      root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, to], row);
+      root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, from], null);
+      lines++;
+    }
+  const aw = getAt(root, [...B, 'awards']) || {};
+  for (const sid of Object.keys(aw)) {
+    const list = aw[sid] && aw[sid].list; if (!list) continue;
+    for (const i of Object.keys(list)) if (list[i] && list[i].playerId === from) root = setAt(root, [...B, 'awards', sid, 'list', i, 'playerId'], to);
+  }
+  return lines;
+}
+
+// Old player profiles left behind when someone switches Roblox accounts get merged into the profile
+// they use now, so their stats, awards and team stay together and there's no stale duplicate.
+// An old profile = it has a Roblox ID but that account isn't signed up anymore (or it was unlinked).
+// It belongs to a current profile with the same Discord, one whose previous Roblox IDs include it,
+// or (if that's the only match) the one current profile with the same name. Never merged if both
+// profiles played in the same game (they can't be the same person).
+function mergeStaleProfiles() {
+  const accts = getAt(root, ['accounts']) || {};
+  const live = rid => !!(rid && accts[String(rid)]);
+  const low = v => String(v || '').trim().toLowerCase();
+  let merged = 0;
+  for (const B of LEAGUE_BASES) {
+    const db = getAt(root, [...B, 'data', 'playerdb']) || {};
+    const keys = Object.keys(db).filter(k => db[k]);
+    const isLive = k => live(db[k].robloxId) && !db[k].unlinked;
+    const isStale = k => !!db[k].robloxId && !db[k].deleted && !isLive(k);
+    const current = keys.filter(isLive);
+    for (const S of keys.filter(isStale)) {
+      const s = db[S];
+      let to = current.find(k => s.discordId && String(db[k].discordId || '') === String(s.discordId))
+        || current.find(k => idList(db[k].previousRobloxIds).map(String).includes(String(s.robloxId)));
+      if (!to && s.name) {
+        const names = new Set([low(s.name), low(s.username)].filter(Boolean));
+        const same = current.filter(k => {
+          const a = accts[String(db[k].robloxId)] || {};
+          return [db[k].name, db[k].username, a.displayName, a.username].some(n => n && names.has(low(n)));
+        });
+        if (same.length === 1) to = same[0];
+      }
+      if (!to || sharesAGame(S, to, B)) continue;
+      const lines = moveHistory(S, to, B);
+      const A = getAt(root, [...B, 'data', 'playerdb', to]) || {};
+      if (!A.code && s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'code'], s.code);
+      if (!A.staff && s.staff && (A.code || s.code) === s.code) root = setAt(root, [...B, 'data', 'playerdb', to, 'staff'], s.staff);
+      const prevIds = [...new Set([...idList(A.previousRobloxIds), String(s.robloxId), ...idList(s.previousRobloxIds)])].filter(x => x !== String(A.robloxId));
+      root = setAt(root, [...B, 'data', 'playerdb', to, 'previousRobloxIds'], prevIds);
+      root = setAt(root, [...B, 'data', 'playerdb', S], null);
+      console.log(`[profiles] merged old profile ${S} (${s.name}) into ${to}: ${lines} box score line(s) (${B.join('/') || 'pba'})`);
+      merged++;
+    }
+  }
+  if (merged) scheduleSave();
+  return merged;
+}
+
+// Move an unlinked player profile (in every league) onto a newly linked Roblox account.
+// If the new Roblox account already has its own profile, the two are merged: its games and awards
+// move onto the profile being moved, and the other record is removed. Refused only if both
+// profiles played in the same game (they can't be the same person).
+function relinkPlayer(token, rec) {
+  const skey = 'relink:' + crypto.createHash('sha256').update(String(token)).digest('hex');
+  const rel = sessions[skey];
+  if (!rel || !rel.relink || rel.exp < Date.now()) return { ok: false };
+  const keys = rel.playerKeys || (rel.playerKey ? { '': rel.playerKey } : {});
+  const newId = String(rec.robloxId);
+  const plan = [];
+  for (const B of LEAGUE_BASES) {
+    const P = keys[B.join('/')], db = getAt(root, [...B, 'data', 'playerdb']) || {};
+    if (!P || !db[P]) continue;
+    const Q = Object.keys(db).find(k => k !== P && String((db[k] || {}).robloxId || '') === newId);
+    // A profile the new Roblox account already has: fold it in if it's empty, refuse if it has history.
+    if (Q && playerHasHistory(Q, B) && sharesAGame(Q, P, B)) return { error: 'Both of these player profiles played in the same game, so they can\'t be merged. Link a different account, or ask an admin for help.' };
+    plan.push({ B, P, Q, db, merge: !!(Q && playerHasHistory(Q, B)) });
+  }
+  if (!plan.length) { delete sessions[skey]; saveSessions(); return { ok: false }; }
+  // The Discord link travels with the profile, unless someone else has linked that Discord since.
+  const first = plan[0].db[plan[0].P] || {};
+  if (first.discordId && !rec.discordId) {
+    const accts = getAt(root, ['accounts']) || {};
+    const takenAcct = Object.values(accts).some(a => a && String(a.discordId || '') === String(first.discordId));
+    const takenProfile = plan.some(({ db, P }) => Object.keys(db).some(k => k !== P && db[k] && String(db[k].discordId || '') === String(first.discordId)));
+    if (!takenAcct && !takenProfile) { rec.discordId = first.discordId; rec.discordUsername = first.discordUsername || ''; rec.discordLinkedAt = Date.now(); }
+  }
+  for (const { B, P, Q, db, merge } of plan) {
+    if (Q && merge) console.log(`[relink] merged ${moveHistory(Q, P, B)} box score line(s) from ${Q} into ${P} (${B.join('/') || 'pba'})`);
+    if (Q) {
+      if (!db[P].code && db[Q].code) root = setAt(root, [...B, 'data', 'playerdb', P, 'code'], db[Q].code);
+      root = setAt(root, [...B, 'data', 'playerdb', Q], null);
+    }
+    const cur = getAt(root, [...B, 'data', 'playerdb', P]) || {};
+    const next = Object.assign({}, cur, { robloxId: newId, username: rec.username, relinkedAt: Date.now(),
+      previousRobloxIds: [...new Set([...idList(cur.previousRobloxIds), String(rel.oldRobloxId)])].filter(x => x !== newId) });
+    if (cur.fromAccount !== false) next.name = rec.displayName || rec.username || cur.name;
+    delete next.unlinked; delete next.unlinkedAt;
+    // The profile's Discord always matches the account it now belongs to.
+    if (rec.discordId) { next.discordId = rec.discordId; next.discordUsername = rec.discordUsername || ''; }
+    else { delete next.discordId; delete next.discordUsername; }
+    root = setAt(root, [...B, 'data', 'playerdb', P], next);
+  }
+  delete sessions[skey]; saveSessions(); scheduleSave();
+  return { ok: true };
+}
+
+// One-time cleanup: remove the 36 sample players the admin panel used to seed.
+const PLACEHOLDER_NAMES = new Set(["J. Marsh", "P. Ibrahim", "O. Castillo", "R. Calloway", "T. Okafor", "J. Farrow", "A. Whitlock", "D. Reyes", "K. Mbeki", "K. Voss", "E. Marchetti", "N. Halvorsen", "M. Solis", "R. Achterberg", "J. Delgado", "G. Prentiss", "C. Ferreira", "S. Renwick", "C. Danvers", "T. Osgood", "W. Kamau", "N. Osei", "H. Vaccaro", "A. Petrova", "L. Tran", "B. Adeyemi", "F. Nakamura", "S. Okonkwo", "D. Falkenrath", "Y. Marchetti", "V. Castellano", "R. Isherwood", "Q. Beaumont", "B. Larkspur", "E. Whitfield", "I. Solano"]);
+function removePlaceholderPlayers() {
+  if (getAt(root, ['meta', 'placeholdersRemoved'])) return;
+  const db = getAt(root, ['data', 'playerdb']) || {};
+  let removed = 0;
+  for (const [k, p] of Object.entries(db)) {
+    if (p && !p.robloxId && PLACEHOLDER_NAMES.has(p.name)) { root = setAt(root, ['data', 'playerdb', k], null); removed++; }
+  }
+  root = setAt(root, ['meta', 'placeholdersRemoved'], Date.now());
+  // Make sure everyone who already signed in has a player record.
+  Object.values(getAt(root, ['accounts']) || {}).forEach(a => { if (a && a.robloxId) ensurePlayerRecord(a); });
+  saveNow();
+  console.log('Removed ' + removed + ' placeholder players');
+}
+
+// One-time per league: give every existing season its own copy of the team list
+// (teams/<seasonId>), and mark one season active (the default one, else the newest).
+// After this, a brand-new season starts with no teams, and old seasons keep theirs.
+function migrateSeasons() {
+  for (const B of LEAGUE_BASES) {
+    if (getAt(root, [...B, 'meta', 'perSeasonTeams'])) continue;
+    const seasons = getAt(root, [...B, 'seasons']) || {};
+    const ids = Object.keys(seasons);
+    const teams = getAt(root, [...B, 'data', 'teams']);
+    for (const sid of ids) if (teams && !getAt(root, [...B, 'teams', sid])) root = setAt(root, [...B, 'teams', sid], teams);
+    if (ids.length && !ids.some(id => seasons[id] && seasons[id].active)) {
+      const pick = ids.find(id => seasons[id] && seasons[id].isDefault) || ids[ids.length - 1];
+      root = setAt(root, [...B, 'seasons', pick, 'active'], true);
+    }
+    root = setAt(root, [...B, 'meta', 'perSeasonTeams'], Date.now());
+    console.log(`Seasons set up for ${B.length ? B[1].toUpperCase() : 'PBA'}: ${ids.length} season(s) got their own team list.`);
+  }
+  saveNow();
+}
+
+async function maybeImport() {
+  if (root !== null || !IMPORT_URL) return;
+  const base = IMPORT_URL.replace(/\/+$/, '');
+  const src = base.endsWith('.json') ? base : base + '/.json';
+  console.log('DB is empty — importing from', src);
+  try {
+    const r = await fetch(src, { signal: AbortSignal.timeout(60000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    root = clean(await r.json());
+    saveNow();
+    console.log('Import complete:', root ? Object.keys(root).join(', ') : '(source was empty)');
+  } catch (e) { console.error('Import failed:', e.message); }
+}
+
+maybeImport().finally(() => {
+  try { removePlaceholderPlayers(); } catch (e) { console.error('Placeholder cleanup failed:', e.message); }
+  try { if (root) migrateSeasons(); } catch (e) { console.error('Season setup failed:', e.message); }
+  // Every account gets a player profile in each league (adds PBCA profiles for existing players).
+  try {
+    const accts = Object.values(getAt(root, ['accounts']) || {}).filter(a => a && a.robloxId);
+    accts.forEach(a => ensurePlayerRecord(a));
+    mergeStaleProfiles();   // old profiles left behind by Roblox account switches
+    if (accts.length) saveNow();
+  } catch (e) { console.error('Profile setup failed:', e.message); }
+  server.listen(PORT, () => {
+    console.log(`PBA data server on :${PORT}  data=${DB_FILE}  auth=${REQUIRE_AUTH ? 'discord' : 'OFF'}`);
+    // Roblox names and avatars: checked a minute after start, then every 3 hours.
+    setTimeout(autoSyncRoblox, 60 * 1000);
+    setInterval(autoSyncRoblox, AUTO_SYNC_MS);
+    sportsbook.start();   // pays out slips every minute
+    if (!process.env.DATA_DIR && !process.env.RAILWAY_VOLUME_MOUNT_PATH && process.env.RAILWAY_ENVIRONMENT) {
+      console.warn('WARNING: no Railway Volume attached — data will be lost on every redeploy!');
+    }
+  });
+});
