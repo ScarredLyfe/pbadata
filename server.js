@@ -971,6 +971,47 @@ function readBody(req) {
   });
 }
 
+// ── Playoffs turn on by themselves ──
+// When every regular-season game of an active season is final (scores, forfeits, ties and 0-0 "not played"
+// all count), seasons/<sid>/playoffs is set to true, the same as the old Playoffs switch. If a regular-season
+// game is reopened later, playoffs that were turned on this way turn back off. Checked every minute, both leagues.
+function autoPlayoffs() {
+  const listOf = v => Array.isArray(v) ? v : Object.values(v || {});
+  let changed = false;
+  for (const B of [[], ['leagues', 'pbca']]) {
+    const seasons = getAt(root, [...B, 'seasons']) || {};
+    for (const [sid, s] of Object.entries(seasons)) {
+      if (!s || typeof s !== 'object' || !s.active) continue;
+      const weeks = listOf(s.seriesConfig).flatMap(x => listOf(x && x.weeks).map(Number)).filter(n => n > 0);
+      const reg = +s.regWeeks || (weeks.length ? Math.max(...weeks) : 0);
+      if (!reg) continue;
+      const sched = getAt(root, [...B, 'schedule', sid]) || {};
+      let total = 0, done = 0;
+      for (const [wk, games] of Object.entries(sched)) {
+        if (!(+wk >= 1 && +wk <= reg) || !games || typeof games !== 'object') continue;
+        for (const g of Object.values(games)) {
+          if (!g || !g.teamA || !g.teamB) continue;
+          total++;
+          if (g.status === 'final') done++;
+        }
+      }
+      const regDone = total > 0 && done === total;
+      if (regDone && !s.playoffs) {
+        root = setAt(root, [...B, 'seasons', sid, 'playoffs'], true);
+        root = setAt(root, [...B, 'seasons', sid, 'playoffsAuto'], true);
+        changed = true;
+        console.log(`[playoffs] ${B.length ? 'pbca' : 'pba'} ${sid}: regular season done, playoffs on`);
+      } else if (!regDone && s.playoffs && s.playoffsAuto) {
+        root = setAt(root, [...B, 'seasons', sid, 'playoffs'], null);
+        root = setAt(root, [...B, 'seasons', sid, 'playoffsAuto'], null);
+        changed = true;
+        console.log(`[playoffs] ${B.length ? 'pbca' : 'pba'} ${sid}: a regular-season game was reopened, playoffs off`);
+      }
+    }
+  }
+  if (changed) scheduleSave();
+}
+
 // Sportsbook: reads and writes the same data tree as everything else.
 const sportsbook = require('./bet')({
   get: segs => getAt(root, segs),
@@ -1399,6 +1440,9 @@ maybeImport().finally(() => {
     setTimeout(autoSyncRoblox, 60 * 1000);
     setInterval(autoSyncRoblox, AUTO_SYNC_MS);
     sportsbook.start();   // pays out slips every minute
+    // Playoffs on/off by themselves when the regular season is (or stops being) done.
+    setTimeout(() => { try { autoPlayoffs(); } catch (e) { console.error('[playoffs]', e.message); } }, 15 * 1000);
+    setInterval(() => { try { autoPlayoffs(); } catch (e) { console.error('[playoffs]', e.message); } }, 60 * 1000);
     if (!process.env.DATA_DIR && !process.env.RAILWAY_VOLUME_MOUNT_PATH && process.env.RAILWAY_ENVIRONMENT) {
       console.warn('WARNING: no Railway Volume attached — data will be lost on every redeploy!');
     }
