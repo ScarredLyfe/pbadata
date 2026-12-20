@@ -352,7 +352,7 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     const S = seasonInfo(B, sid);
     if (!S) return { on: false };
     S.B = B; S.sid = sid;
-    const on = !!S.season.betting;
+    const on = lg === 'pba';   // the Sportsbook is always on in PBA (no per-season switch)
     const round = currentRound(S);
     if (!round) { const v = { on, round: null, games: [] }; cache[ck] = { at: Date.now(), v }; return v; }
     const M = teamModel(S), PM = playerModel(B, sid);
