@@ -298,8 +298,8 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     return null;
   }
   // Top props for a group of games: the best Safe (a low line they almost always clear), Value (the main line
-  // they've beaten most often) and Risky (a high line they've hit at least once).
-  function pickProps(games, PM) {
+  // they've beaten most often) and Risky (a high line they've hit at least once), 5 of each.
+  function pickProps(games, PM, per = 5) {
     const cand = [];
     for (const g of games) for (const p of g.props) {
       const rows = (PM.lines[p.pid] || {}).cur || [];
@@ -314,12 +314,16 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
         }
       }
     }
-    const used = new Set(), out = [];
+    // Up to `per` picks for each tag (Safe / Value / Risky), a player at most once per tag.
+    const out = [];
     const take = (tag, list, reason) => {
-      const c = list.find(x => !used.has(x.pid));
-      if (!c) return;
-      used.add(c.pid);
-      out.push(Object.assign({ tag, reason: reason(c) }, c));
+      const used = new Set();
+      for (const c of list) {
+        if (out.filter(x => x.tag === tag).length >= per) break;
+        if (used.has(c.pid)) continue;
+        used.add(c.pid);
+        out.push(Object.assign({ tag, reason: reason(c), rate: Math.round(rate(c) * 1000) / 1000 }, c));
+      }
     };
     const rate = c => c.hits / Math.max(1, c.games);
     take('Safe', cand.filter(c => !c.limited && c.mult >= 1.2 && c.mult <= 1.55 && rate(c) >= 0.8).sort((a, b) => rate(b) - rate(a) || b.mult - a.mult),
@@ -368,7 +372,7 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
         ml: lines.ml, spread: lines.spread, total: lines.total, expMargin: lines.expMargin, expTotal: lines.expTotal, pHome: lines.pHome, props });
     }
     const form = teamForm(S);
-    for (const g of games) g.tip = g.open ? gameTip(g, form) : null;
+    for (const g of games) { g.tip = g.open ? gameTip(g, form) : null; g.topProps = g.open ? pickProps([g], PM) : []; }   // (the bot merges these per post)
     const topProps = {};
     for (const wk of round.weeks) for (const d of DV ? [1, 2] : [null]) {
       const tp = pickProps(games.filter(g => g.open && g.week === wk && g.div === d), PM);
