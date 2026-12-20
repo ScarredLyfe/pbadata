@@ -93,9 +93,17 @@ module.exports = function sportsbook({ get, set, sessionOf, send, readBody }) {
     return { key: 'W' + wk, weeks: [wk], name: `Week ${wk}`, playoff: false };
   }
   function roundName(S, r) {
-    const bk = get([...baseOfSeason(S), 'bracket', S.sid]) || {};
+    const bk = S._bk || get([...baseOfSeason(S), 'bracket', S.sid]) || {};
+    // Play-In (Bracket Manager): round 0 is the play-in, then a bracket of clinched teams + play-in winners.
+    const pi = bk.mode !== 'conference' && bk.mode !== 'grouping' && bk.playIn && +bk.playIn.count > 0 ? bk.playIn : null;
+    if (pi) {
+      const custom = list(bk.roundNames || [])[r];
+      if (custom && String(custom).trim()) return String(custom).trim();
+      if (r === 0) return 'Play-In';
+      return roundName(Object.assign({}, S, { _bk: { mode: 'overall', teamCount: (+pi.clinch || 0) + Math.floor(+pi.count / 2), roundNames: list(bk.roundNames || []).slice(1) } }), r - 1);
+    }
     const teams = bk.mode === 'conference' ? (+bk.perConf || 4) * 2 : (+bk.teamCount || 8);
-    const rounds = Math.max(1, Math.round(Math.log2(Math.max(2, teams))));
+    const rounds = Math.max(1, Math.ceil(Math.log2(Math.max(2, teams))));
     const auto = rounds <= 1 ? ['Finals'] : rounds === 2 ? ['Semifinals', 'Finals'] : rounds === 3 ? ['Quarterfinals', 'Semifinals', 'Finals']
       : rounds === 4 ? ['First Round', 'Quarterfinals', 'Semifinals', 'Finals'] : Array.from({ length: rounds }, (_, i) => i === rounds - 1 ? 'Finals' : i === rounds - 2 ? 'Semifinals' : i === rounds - 3 ? 'Quarterfinals' : 'Round ' + (i + 1));
     const custom = list(bk.roundNames || [])[r];
