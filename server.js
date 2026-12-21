@@ -1012,6 +1012,52 @@ function autoPlayoffs() {
   if (changed) scheduleSave();
 }
 
+// ── Playoff games waiting on a series ──
+// Post Round can post a matchup before one of its teams is known: its games are saved with one side empty
+// and waitFor = [A, B] (the two teams of a series in the round before). Once A or B has won that series,
+// the winner is put into the empty side. The bot then edits the Matchups post and makes the thread.
+function fillPlayoffWaits() {
+  const listOf = v => Array.isArray(v) ? v : Object.values(v || {});
+  let changed = false;
+  for (const B of [[], ['leagues', 'pbca']]) {
+    const seasons = getAt(root, [...B, 'seasons']) || {};
+    for (const [sid, s] of Object.entries(seasons)) {
+      if (!s || typeof s !== 'object' || !s.active) continue;
+      const weeksCfg = listOf(s.seriesConfig).flatMap(x => listOf(x && x.weeks).map(Number)).filter(n => n > 0);
+      const reg = +s.regWeeks || (weeksCfg.length ? Math.max(...weeksCfg) : 0);
+      const sched = getAt(root, [...B, 'schedule', sid]) || {};
+      const bk = getAt(root, [...B, 'bracket', sid]) || {};
+      const seriesLen = listOf(bk.series);
+      for (const [wk, games] of Object.entries(sched)) {
+        if (!games || typeof games !== 'object') continue;
+        for (const [gid, g] of Object.entries(games)) {
+          if (!g || !g.waitFor || (g.teamA && g.teamB)) continue;
+          const [x, y] = listOf(g.waitFor);
+          if (!x || !y) continue;
+          const prevWeek = +wk - 1;
+          const bo = +seriesLen[prevWeek - reg - 1] || 1, need = Math.ceil(bo / 2);
+          let wx = 0, wy = 0;
+          for (const pg of Object.values(sched[prevWeek] || {})) {
+            if (!pg || pg.status !== 'final') continue;
+            if (!((pg.teamA === x && pg.teamB === y) || (pg.teamA === y && pg.teamB === x))) continue;
+            let w = null;
+            if (pg.forfeit) w = pg.winner;
+            else if (pg.scoreA != null && pg.scoreB != null && +pg.scoreA !== +pg.scoreB) w = +pg.scoreA > +pg.scoreB ? pg.teamA : pg.teamB;
+            if (w === x) wx++; else if (w === y) wy++;
+          }
+          const winner = wx >= need ? x : wy >= need ? y : null;
+          if (!winner) continue;
+          root = setAt(root, [...B, 'schedule', sid, wk, gid, g.teamA ? 'teamB' : 'teamA'], winner);
+          root = setAt(root, [...B, 'schedule', sid, wk, gid, 'waitFor'], null);
+          changed = true;
+          console.log(`[playoffs] ${B.length ? 'pbca' : 'pba'} ${sid} week ${wk} ${gid}: ${winner} won its series, filled in`);
+        }
+      }
+    }
+  }
+  if (changed) scheduleSave();
+}
+
 // Sportsbook: reads and writes the same data tree as everything else.
 const sportsbook = require('./bet')({
   get: segs => getAt(root, segs),
@@ -1443,6 +1489,8 @@ maybeImport().finally(() => {
     // Playoffs on/off by themselves when the regular season is (or stops being) done.
     setTimeout(() => { try { autoPlayoffs(); } catch (e) { console.error('[playoffs]', e.message); } }, 15 * 1000);
     setInterval(() => { try { autoPlayoffs(); } catch (e) { console.error('[playoffs]', e.message); } }, 60 * 1000);
+    // Playoff games waiting on a series: the winner goes in once that series is over.
+    setInterval(() => { try { fillPlayoffWaits(); } catch (e) { console.error('[playoffs] fill', e.message); } }, 30 * 1000);
     if (!process.env.DATA_DIR && !process.env.RAILWAY_VOLUME_MOUNT_PATH && process.env.RAILWAY_ENVIRONMENT) {
       console.warn('WARNING: no Railway Volume attached — data will be lost on every redeploy!');
     }
