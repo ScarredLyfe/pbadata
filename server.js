@@ -1272,11 +1272,8 @@ function privacyRequest(who, action) {
     for (const sid of Object.keys(box)) for (const wk of Object.keys(box[sid] || {})) for (const gid of Object.keys(box[sid][wk] || {}))
       for (const side of ['teamA', 'teamB']) if (box[sid][wk][gid] && box[sid][wk][gid][side] && box[sid][wk][gid][side][k])
         root = setAt(root, [...B, 'boxscores', sid, wk, gid, side, k, 'name'], NAME);
-    const aw = getAt(root, [...B, 'awards']) || {};
-    for (const sid of Object.keys(aw)) {
-      const list = aw[sid] && aw[sid].list; if (!list) continue;
-      for (const i of Object.keys(list)) if (list[i] && list[i].playerId === k && list[i].name) root = setAt(root, [...B, 'awards', sid, 'list', i, 'name'], NAME);
-    }
+    // Awards stay linked to the player id, which now shows as "Deleted Player". (An award's "name" is the
+    // award's own title, like "MVP", so it isn't renamed.)
   }
   saveSessions(); scheduleSave();
   return { action, sessionsEnded: ended, robloxId: rid || null, found: !!acct, profiles: profiles.length };
@@ -1292,7 +1289,7 @@ function playerHasHistory(pid, B = []) {
   const aw = getAt(root, [...B, 'awards']) || {};
   for (const sid of Object.keys(aw)) {
     const list = aw[sid] && aw[sid].list;
-    if ((Array.isArray(list) ? list : Object.values(list || {})).some(a => a && a.playerId === pid)) return true;
+    if ((Array.isArray(list) ? list : Object.values(list || {})).some(a => a && (a.playerId === pid || (Array.isArray(a.playerIds) ? a.playerIds : Object.values(a.playerIds || {})).includes(pid)))) return true;
   }
   return false;
 }
@@ -1322,7 +1319,13 @@ function moveHistory(from, to, B = []) {
   const aw = getAt(root, [...B, 'awards']) || {};
   for (const sid of Object.keys(aw)) {
     const list = aw[sid] && aw[sid].list; if (!list) continue;
-    for (const i of Object.keys(list)) if (list[i] && list[i].playerId === from) root = setAt(root, [...B, 'awards', sid, 'list', i, 'playerId'], to);
+    for (const i of Object.keys(list)) {
+      if (!list[i]) continue;
+      if (list[i].playerId === from) root = setAt(root, [...B, 'awards', sid, 'list', i, 'playerId'], to);
+      // Team awards: everyone who has it is in playerIds.
+      const ids = Array.isArray(list[i].playerIds) ? list[i].playerIds : Object.values(list[i].playerIds || {});
+      if (ids.includes(from)) root = setAt(root, [...B, 'awards', sid, 'list', i, 'playerIds'], [...new Set(ids.map(x => x === from ? to : x))]);
+    }
   }
   return lines;
 }
