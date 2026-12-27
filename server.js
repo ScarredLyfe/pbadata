@@ -1014,7 +1014,8 @@ function autoPlayoffs() {
 
 // ── Playoff games waiting on a series ──
 // Post Round can post a matchup before one of its teams is known: its games are saved with one side empty
-// and waitFor = [A, B] (the two teams of a series in the round before). Once A or B has won that series,
+// and waitFor = [A, B] (the two teams of a series in the round before), or with both sides empty and
+// waitA / waitB (one series each). Once A or B has won that series,
 // the winner is put into the empty side. The bot then edits the Matchups post and makes the thread.
 function fillPlayoffWaits() {
   const listOf = v => Array.isArray(v) ? v : Object.values(v || {});
@@ -1031,8 +1032,13 @@ function fillPlayoffWaits() {
       for (const [wk, games] of Object.entries(sched)) {
         if (!games || typeof games !== 'object') continue;
         for (const [gid, g] of Object.entries(games)) {
-          if (!g || !g.waitFor || (g.teamA && g.teamB)) continue;
-          const [x, y] = listOf(g.waitFor);
+          if (!g || (g.teamA && g.teamB)) continue;
+          // Which side waits on which series: waitA / waitB (both sides waiting), or waitFor (the one empty side).
+          const jobs = [];
+          if (g.waitA && !g.teamA) jobs.push(['teamA', 'waitA', listOf(g.waitA)]);
+          if (g.waitB && !g.teamB) jobs.push(['teamB', 'waitB', listOf(g.waitB)]);
+          if (g.waitFor) jobs.push([g.teamA ? 'teamB' : 'teamA', 'waitFor', listOf(g.waitFor)]);
+          for (const [slot, field, [x, y]] of jobs) {
           if (!x || !y) continue;
           const prevWeek = +wk - 1;
           const bo = +seriesLen[prevWeek - reg - 1] || 1, need = Math.ceil(bo / 2);
@@ -1047,10 +1053,11 @@ function fillPlayoffWaits() {
           }
           const winner = wx >= need ? x : wy >= need ? y : null;
           if (!winner) continue;
-          root = setAt(root, [...B, 'schedule', sid, wk, gid, g.teamA ? 'teamB' : 'teamA'], winner);
-          root = setAt(root, [...B, 'schedule', sid, wk, gid, 'waitFor'], null);
+          root = setAt(root, [...B, 'schedule', sid, wk, gid, slot], winner);
+          root = setAt(root, [...B, 'schedule', sid, wk, gid, field], null);
           changed = true;
           console.log(`[playoffs] ${B.length ? 'pbca' : 'pba'} ${sid} week ${wk} ${gid}: ${winner} won its series, filled in`);
+          }
         }
       }
     }
