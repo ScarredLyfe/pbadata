@@ -1087,6 +1087,33 @@ const server = http.createServer(async (req, res) => {
     try { if (await sportsbook.handle(req, res, url)) return; } catch (e) { console.error('[sportsbook]', e); return send(res, 500, { error: 'Something went wrong. Try again.' }); }
     return send(res, 404, { error: 'Not found' });
   }
+  // Team logos uploaded in Admin → Teams. The website turns the picture into a PNG (up to 512 px, the
+  // transparent parts kept) and sends it here; it's saved in the data folder as logo-<hash>.png (so it's
+  // in /admin/backup too) and served from /logos/<name>. Only someone who can edit that league's teams can upload.
+  if (url.pathname === '/upload/team-logo' && req.method === 'POST') {
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'That picture is too big' }); }
+    const lg = String(body.league || 'pba').toLowerCase();
+    const base = lg === 'pba' ? [] : ['leagues', lg];
+    if (lg !== 'pba' && !LEAGUE_IDS.includes(lg)) return send(res, 400, { error: 'Unknown league' });
+    const code = String(body.code || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 20) || 'team';
+    const denied = await authorizeWrite(req, url, [[...base, 'teams']]);
+    if (denied) return send(res, denied[0], { error: denied[1] });
+    const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(String(body.png || ''));
+    const buf = m ? Buffer.from(m[1], 'base64') : null;
+    if (!buf || buf.length < 8 || buf.readUInt32BE(0) !== 0x89504E47) return send(res, 400, { error: 'That isn\'t a PNG' });
+    if (buf.length > 3 * 1024 * 1024) return send(res, 400, { error: 'That picture is too big (3 MB at most)' });
+    const name = 'logo-' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16) + '.png';
+    try { fs.writeFileSync(path.join(DATA_DIR, name), buf); } catch (e) { return send(res, 500, { error: 'Couldn\'t save the picture' }); }
+    const origin = PUBLIC_URL || ('https://' + (req.headers.host || 'api.pbarblx.org'));
+    return send(res, 200, { url: origin + '/logos/' + name });
+  }
+  if (url.pathname.startsWith('/logos/') && (req.method === 'GET' || req.method === 'HEAD')) {
+    const name = url.pathname.slice(7);
+    if (!/^logo-[a-f0-9]{16}\.png$/.test(name)) return send(res, 404, { error: 'Not found' });
+    let buf; try { buf = fs.readFileSync(path.join(DATA_DIR, name)); } catch { return send(res, 404, { error: 'Not found' }); }
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
+    return res.end(req.method === 'HEAD' ? undefined : buf);
+  }
   // Full backup for moving hosts (admin key only): every saved file in the data folder (db.json,
   // sessions.json, the alt-check files), base64 in one JSON. migrate/restore.js writes them back.
   if (url.pathname === '/admin/backup' && req.method === 'GET') {
