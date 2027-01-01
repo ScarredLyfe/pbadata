@@ -144,7 +144,7 @@ async function discordIdFromToken(token) {
 // data/adminAccess/<discordId> = { name, sections: ['teams','stats',...] }
 // Super admins (SUPER_ADMIN_DISCORD_IDS, or a legacy role:'super') can do everything,
 // including managing access. Older role:'regular' records keep what they had before.
-const ALL_SECTIONS = ['teams', 'stats', 'schedule', 'seasons', 'bracket', 'accolades', 'applications'];
+const ALL_SECTIONS = ['teams', 'stats', 'schedule', 'seasons', 'bracket', 'accolades', 'applications', 'home'];
 // Two leagues share this server. PBA lives at the top of the database (as before); PBCA lives under
 // leagues/pbca/ with the same layout (data/teams, seasons, schedule, boxscores, …, its own admin list).
 // Roblox/Discord accounts are shared; each league has its own player profiles (team, stats).
@@ -183,6 +183,7 @@ function sectionsForPath(segs) {
   if (a === 'boxscores') return ['stats'];                           // player box scores (Stats & Score)
   if (a === 'statLogQueue') return ['stats'];                        // Import Stats logs for the bot's Game Logs channel
   if (a === 'applications') return ['applications'];                // staff application forms (the Discord bot's panel)
+  if (a === 'home') return ['home'];                                // the home page's Latest row (videos and pictures)
   return null; // data/adminAccess, data/playerdb, accounts, the root, anything else
 }
 function allowed(perms, segs) {
@@ -1107,11 +1108,31 @@ const server = http.createServer(async (req, res) => {
     const origin = PUBLIC_URL || ('https://' + (req.headers.host || 'api.pbarblx.org'));
     return send(res, 200, { url: origin + '/logos/' + name });
   }
+  // Home page pictures (the Latest row on the home page: pictures and video thumbnails). The site
+  // turns each into a JPEG (at most 1600 px) before sending it. Admins who can edit <league>/home.
+  if (url.pathname === '/upload/home-image' && req.method === 'POST') {
+    let body; try { body = (await readBody(req)) || {}; } catch { return send(res, 400, { error: 'That picture is too big' }); }
+    const lg = String(body.league || 'pba').toLowerCase();
+    const base = lg === 'pba' ? [] : ['leagues', lg];
+    if (lg !== 'pba' && !LEAGUE_IDS.includes(lg)) return send(res, 400, { error: 'Unknown league' });
+    const denied = await authorizeWrite(req, url, [[...base, 'home']]);
+    if (denied) return send(res, denied[0], { error: denied[1] });
+    const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(String(body.image || ''));
+    const buf = m ? Buffer.from(m[2], 'base64') : null;
+    const isPng = buf && buf.length > 8 && buf.readUInt32BE(0) === 0x89504E47;
+    const isJpg = buf && buf.length > 3 && buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF;
+    if (!isPng && !isJpg) return send(res, 400, { error: 'That isn\'t a PNG or JPEG' });
+    if (buf.length > 4 * 1024 * 1024) return send(res, 400, { error: 'That picture is too big (4 MB at most)' });
+    const name = 'img-' + crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16) + (isPng ? '.png' : '.jpg');
+    try { fs.writeFileSync(path.join(DATA_DIR, name), buf); } catch (e) { return send(res, 500, { error: 'Couldn\'t save the picture' }); }
+    const origin = PUBLIC_URL || ('https://' + (req.headers.host || 'api.pbarblx.org'));
+    return send(res, 200, { url: origin + '/logos/' + name });
+  }
   if (url.pathname.startsWith('/logos/') && (req.method === 'GET' || req.method === 'HEAD')) {
     const name = url.pathname.slice(7);
-    if (!/^logo-[a-f0-9]{16}\.png$/.test(name)) return send(res, 404, { error: 'Not found' });
+    if (!/^(logo-[a-f0-9]{16}\.png|img-[a-f0-9]{16}\.(png|jpg))$/.test(name)) return send(res, 404, { error: 'Not found' });
     let buf; try { buf = fs.readFileSync(path.join(DATA_DIR, name)); } catch { return send(res, 404, { error: 'Not found' }); }
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
+    res.writeHead(200, { 'Content-Type': /\.jpg$/.test(name) ? 'image/jpeg' : 'image/png', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
     return res.end(req.method === 'HEAD' ? undefined : buf);
   }
   // Full backup for moving hosts (admin key only): every saved file in the data folder (db.json,
